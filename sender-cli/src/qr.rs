@@ -178,11 +178,11 @@ mod tests {
     }
 
     #[test]
-    fn unpacking_octants_recovers_every_module_including_white_padding() {
+    fn unpacking_octants_recovers_every_module_including_white_padding() -> Result<(), String> {
         let masks: HashMap<_, _> = OCTANTS.into_iter().zip(0u8..=255).collect();
         for hint in [None, Some(2), Some(16), Some(20), Some(40)] {
-            let (text, v) = render_ansi(b"wink", 2, hint, Render::Octant).unwrap();
-            let expected = encode(b"wink", v).unwrap();
+            let (text, v) = render_ansi(b"wink", 2, hint, Render::Octant)?;
+            let expected = encode(b"wink", v).ok_or("QR encoding failed")?;
             let size = expected.width();
             for (row, line) in text.lines().enumerate() {
                 for (col, ch) in line.chars().enumerate() {
@@ -197,5 +197,6 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 }

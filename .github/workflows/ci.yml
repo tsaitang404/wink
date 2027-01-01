@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'release/*']
+    branches: [main, multi-qr, 'release/*']
   pull_request:
 
 jobs:
@@ -29,9 +29,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y liblzma-dev
       - run: cargo fmt --check
         working-directory: sender-cli
-      - run: cargo clippy -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: sender-cli
-      - run: cargo test
+      - run: cargo test --locked
         working-directory: sender-cli
 
   rust-build:

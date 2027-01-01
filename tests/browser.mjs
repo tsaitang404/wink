@@ -60,10 +60,13 @@ async function fixtures(dir) {
     samples.original = 'Rust to browser · 压缩测试\n'.repeat(500);
     writeFileSync(file, samples.original);
     samples.terminal = [];
-    for (const [args, mode, width, height] of [
+    for (const [args, mode, width, height, grid] of [
       [[], 'half', 61, 31], // 管道即使继承 VTE_VERSION 也不得探测或输出八分砖
       [['--render', 'half', '-v15'], 'half', 81, 41],
       [['--render', 'octant'], 'octant', 51, 26],
+      [['--render', 'half', '--grid', '2x2', '-v15'], 'half', 164, 83, '2×2'],
+      [['--render', 'octant', '--grid', '2x2', '-v15'], 'octant', 84, 43, '2×2'],
+      [['--render', 'octant', '--grid', '2x3', '-v15'], 'octant', 127, 43, '2×3'],
     ]) {
       const output = execFileSync(process.env.WINK_CLI, [file, ...args], {
         input: ' q\nq',
@@ -78,7 +81,7 @@ async function fixtures(dir) {
       const rows = frame.split('\n').slice(0, -1);
       assert.equal(rows.length, height);
       assert.ok(rows.every((line) => [...line].length === width));
-      samples.terminal.push({ mode, preview, frame });
+      samples.terminal.push({ mode, preview, frame, grid });
     }
   }
   return samples;
@@ -484,14 +487,14 @@ async function run(sender, receiver, samples) {
     for (let mask = 0; mask < 256; mask++) {
       if (!predefined.has(mask)) octants.set(String.fromCodePoint(cp++), mask);
     }
-    function ansiCanvas(text, mode) {
+    function ansiCanvas(text, mode, scale = 6) {
       const rows = text.replace(/\n$/, '').split('\n');
       const octant = mode === 'octant';
       const w = octant ? 2 : 1;
       const h = octant ? 4 : 2;
       const pixels = document.createElement('canvas');
-      pixels.width = ([...rows[0]].length * w + 8) * 6;
-      pixels.height = (rows.length * h + 8) * 6;
+      pixels.width = ([...rows[0]].length * w + 8) * scale;
+      pixels.height = (rows.length * h + 8) * scale;
       const ctx = pixels.getContext('2d');
       ctx.fillStyle = 'white';
       ctx.fillRect(0, 0, pixels.width, pixels.height);
@@ -502,23 +505,36 @@ async function run(sender, receiver, samples) {
           check(mask >= 0, 'unknown terminal glyph');
           for (let i = 0; i < h * w; i++) {
             if (mask & (1 << i))
-              ctx.fillRect(24 + 6 * (x * w + (i % w)), 24 + 6 * (y * h + Math.floor(i / w)), 6, 6);
+              ctx.fillRect(
+                scale * (4 + x * w + (i % w)),
+                scale * (4 + y * h + Math.floor(i / w)),
+                scale,
+                scale,
+              );
           }
         }),
       );
       return pixels;
     }
-    for (const { mode, preview, frame } of samples.terminal) {
+    for (const { mode, preview, frame, grid } of samples.terminal) {
       await start();
       await scan(ansiCanvas(preview, mode));
       check(
         r('manifest-card').style.display === 'block' &&
           r('mf-name').textContent === 'sample.txt' &&
+          r('mf-layout').textContent.includes(grid ?? '单码') &&
           r('mf-k').textContent === '1',
         'CLI preview ' + mode,
       );
       delivered = undefined;
-      await scan(ansiCanvas(frame, mode));
+      await scan(ansiCanvas(frame, mode, grid ? 4 : 6));
+      if (grid) {
+        const expected = grid === '2×2' ? 4 : 6;
+        check(
+          r('debug-multi').textContent.includes('识别 ' + expected + ' 码'),
+          'CLI alignment ' + grid + ' ' + mode + ' ' + r('debug-multi').textContent,
+        );
+      }
       check(
         !queue.length && !r('verified').hidden && (await delivered?.text()) === samples.original,
         'CLI ' + mode + ' → XZ → browser: ' + r('status').textContent,

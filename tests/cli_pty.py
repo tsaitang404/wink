@@ -50,9 +50,14 @@ def check(expected, *, size=(80, 40), args=(), reply=None, **env):
                 assert output.count(QUERY) == int(reply is not None)
                 assert expected.encode() in output, (expected, output[-160:])
                 assert output.index(b"\x1b[0m") < output.index(expected.encode())
-                os.write(master, b" q\nq")
+                multi = any(arg.startswith("--grid") for arg in args)
+                os.write(master, b" f7\n q\nq" if multi else b" q\nq")
                 receive(b"\x1b[?1049l")
                 assert b"#0 K=" in output
+                if multi:
+                    # 整屏从 0 起，暂停到包含 7 的那一屏，继续后一整屏应从 8 起。
+                    assert b"#7 K=" in output and b"#8 K=" in output
+                    assert output.count(b"\x1b[H") == 3
                 assert proc.wait(timeout=2) == 0
                 assert termios.tcgetattr(slave) == original
             finally:
@@ -72,4 +77,6 @@ if __name__ == "__main__":
     check("half v10", TERM="screen-256color")
     check("half v10", args=("--render=half",))
     check("octant v20", args=("--render", "octant"), TMUX="1")
+    check("octant v15", size=(84, 45), args=("--grid", "2x2"), reply=VTE)
+    check("half v10", size=(124, 65), args=("--grid=2x2", "--render", "half"))
     print("CLI PTY checks passed.")

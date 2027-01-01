@@ -57,10 +57,12 @@ wink 光学文件传输协议：屏幕/终端对镜头 wink 传文件。
 
 ## 4. 元信息帧 Manifest
 
+下面的偏移量对应 v1。v2 在偏移 8 插入一个 `u8 layout`，从 `nameLen` 开始所有字段顺延 1 字节，文件名从偏移 37 开始。
+
 | 偏移 | 大小 | 字段 |
 |---|---|---|
 | 0 | 4 | magic `"WNKM"` |
-| 4 | u8 | version = 1 |
+| 4 | u8 | version = 1 或 2 |
 | 5 | u8 | payloadType：0=文件 1=文本 |
 | 6 | u8 | compression |
 | 7 | u8 | codec：0=黑白 1=四色 2=八色 |
@@ -71,12 +73,16 @@ wink 光学文件传输协议：屏幕/终端对镜头 wink 传文件。
 | 20 | u16 | blockLen |
 | 22 | u16 | sessionId |
 | 24 | u16 | qrVersion（建议） |
-| 26 | u16 | fps（建议） |
-| 28 | u32 | estSeconds = ceil(1.15*k/fps) |
+| 26 | u16 | fps（每秒刷新画面数） |
+| 28 | u32 | estSeconds = ceil(115*k/(100*fps*N)) |
 | 32 | 4 | payloadFnv（预校验） |
 | 36 | nameLen | 文件名 |
 
-元信息帧永远黑白 QR（最可靠），codec 字段声明帧流编码。
+元信息帧使用黑白 QR，codec 字段声明帧流编码。v1 的布局固定为单码。v2 的布局编号依次为 0（单码）、1（1×2）、2（1×3）、3（2×2）、4（2×3）。其他布局、未知版本或长度不符的预览应忽略。
+
+从 v0.10.2 起，单码发送 v1，多码发送 v2。接收端同时解析两版，并保留 v0.10.0 和 v0.10.1 的 v2 单码兼容性。未扫预览时也能从帧头独立建立解码器。
+
+每屏包含 N 个独立数据帧，N 为行数乘以列数。第 t 屏从左到右、从上到下的位置 p 携带 `seq = (t*N + p) mod 2^32`。每次刷新推进 N 个序号。定位帧号时暂停在包含目标的整屏，恢复后发送下一屏。帧头、容器及喷泉码算法与单码相同。
 
 ## 5. 喷泉码参数
 
@@ -92,6 +98,6 @@ wink 光学文件传输协议：屏幕/终端对镜头 wink 传文件。
 - `soliton-k100.bin`：solitonCdf(100) 原始 Float64 字节
 - `frame-session1.bin`：固定帧字节
 - `container-sample.bin`：固定容器字节
-- `manifest-sample.bin`：固定 manifest 字节
+- `manifest-sample.bin`、`manifest-v2.bin`、`manifest-layout0.bin` 覆盖 v1 单码、v2 四码和旧版 v2 单码
 
 TS 生成（单一权威），Rust 断言相等。

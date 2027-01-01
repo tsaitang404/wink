@@ -46,7 +46,7 @@
   </head>
   <body>
     <header>
-      wink 发送端
+      wink 发送端 <span id="version" class="sub"></span>
       <div class="sub">选个文件，对镜头 wink</div>
     </header>
 
@@ -66,12 +66,22 @@
     <div id="params">
       <h3>⚙️ 传输参数（开始前可调）</h3>
       <div class="param-row">
-        <span>帧率</span>
+        <label for="qr-layout">布局</label>
+        <select id="qr-layout">
+          <option value="0" selected>单码</option>
+          <option value="1">1×2（双码）</option>
+          <option value="2">1×3（三码）</option>
+          <option value="3">2×2（四码）</option>
+          <option value="4">2×3（六码）</option>
+        </select>
+      </div>
+      <div class="param-row">
+        <label for="fps">每秒刷新次数</label>
         <input type="range" id="fps" min="5" max="60" value="30" step="5" />
         <span id="fps-label">30</span>
       </div>
       <div class="param-row">
-        <span>二维码尺寸</span>
+        <label for="qr-size">每码尺寸</label>
         <select id="qr-size">
           <option value="15">v15（小，适合远距离）</option>
           <option value="20" selected>v20</option>
@@ -79,13 +89,14 @@
           <option value="40">v40（大，高带宽）</option>
         </select>
       </div>
-      <div class="hint" style="font-size:11px;color:#666;margin-top:4px">块长自动优化，无需设置</div>
+      <div class="hint" id="layout-hint">块长自动优化，无需设置</div>
     </div>
 
     <div id="info">
       <span id="info-text">选文件后显示接收端地址二维码</span>
     </div>
 
+    <button id="preview-toggle" class="btn ghost" hidden></button>
     <div id="stream-controls">
       <div id="seq-label"></div>
       <div class="param-row">

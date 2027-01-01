@@ -83,7 +83,13 @@ function hex64(f: number): string {
     payloadFnv: 0x12345678,
   });
   writeFileSync(join(outDir, 'manifest-sample.bin'), packManifest(m));
-  console.log('manifest-sample.bin:', packManifest(m).length, 'bytes');
+  writeFileSync(join(outDir, 'manifest-v2.bin'), packManifest(buildManifest({ ...m, layout: 3 })));
+  // v0.10.0/1 也曾为单码写 v2，保留该样本用于回归。
+  const legacy = buildManifest({
+    ...m, name: 'a.bin', originalSize: 500, transmittedSize: 500,
+    blockLen: 64, sessionId: 3, qrVersion: 20, payloadFnv: 0,
+  });
+  writeFileSync(join(outDir, 'manifest-layout0.bin'), packManifest({ ...legacy, version: 2 }));
 }
 
 // 6. splitmix32-seq.bin: splitmix32(1234) 前 64 个 u32 值（小端）

@@ -11,7 +11,7 @@ import {
   type FrameHeader,
 } from '../../shared/protocol.ts';
 import { unpackFile, unpackSnippet, verifyFile } from '../../shared/container.ts';
-import { parseManifest } from '../../shared/manifest.ts';
+import { parseManifest, codesPerScreen, LAYOUT_GRID, type Layout } from '../../shared/manifest.ts';
 
 const $ = (id: string) => document.getElementById(id)!;
 $('version').textContent = `v${__APP_VERSION__}`;
@@ -25,6 +25,10 @@ let manifest: ReturnType<typeof parseManifest> = null;
 let decoder: LTDecoder | null = null;
 let currentIdentity = '';
 let startTime = 0;
+let multiZeroStreak = 0;
+const scanStats = $('debug-multi');
+const region = document.createElement('canvas');
+const regionCtx = region.getContext('2d', { willReadFrequently: true })!;
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -90,6 +94,8 @@ async function startCamera() {
     await video.play();
     if (signal.aborted) return;
     decoder = null;
+    multiZeroStreak = 0;
+    scanStats.hidden = true;
     manifest = null;
     currentIdentity = '';
     $('manifest-card').style.display = 'none';
@@ -117,14 +123,68 @@ async function scanFrame(signal: AbortSignal) {
     tryHarder: true,
   });
   if (signal.aborted) return;
-  for (const result of results) {
-    const container = handleBytes(result.bytes);
-    if (container) return container;
+  const batch = results.map((r) => r.bytes).filter((b) => b.length > 0);
+  const fullCount = batch.length;
+  const layout = manifest?.layout ?? 0;
+  if (layout && fullCount < codesPerScreen(layout)) {
+    await scanRegions(layout, batch, signal);
+    if (signal.aborted) return;
   }
-  return;
+
+  // 同屏只更新一次统计和块网格。首个完整容器立即结束这一批，避免重复交付。
+  let lastSeq: number | undefined;
+  let complete: Uint8Array | undefined;
+  for (const bytes of batch) {
+    const result = handleBytes(bytes);
+    if (!result) continue;
+    if (result.seq !== undefined) lastSeq = Math.max(lastSeq ?? 0, result.seq);
+    complete = result.container;
+    if (complete) break;
+  }
+  if (lastSeq !== undefined && decoder) updateProgress(decoder, lastSeq);
+  scanStats.hidden = !manifest?.layout && batch.length < 2;
+  multiZeroStreak = manifest?.layout && !batch.length ? multiZeroStreak + 1 : 0;
+  if (!scanStats.hidden) {
+    scanStats.textContent =
+      multiZeroStreak >= 10
+        ? '连续未识别到二维码，请让所有码和白边入镜并调整对焦'
+        : `每帧识别 ${batch.length} 码（整图 ${fullCount}，补扫 ${batch.length - fullCount}）`;
+  }
+  return complete;
 }
 
-function handleBytes(bytes: Uint8Array): Uint8Array | undefined {
+// 已知多码布局时，用居中网格分区补扫。各分区留出边缘，整图已读到的码只提交一次。
+async function scanRegions(layout: Layout, batch: Uint8Array[], signal: AbortSignal) {
+  const { rows, cols } = LAYOUT_GRID[layout];
+  const cell = Math.min(canvas.width / cols, canvas.height / rows);
+  const side = Math.ceil(cell * 1.12);
+  const zoom = Math.min(960, side * 3);
+  if (region.width !== zoom) region.width = region.height = zoom;
+  regionCtx.imageSmoothingEnabled = false;
+  const count = codesPerScreen(layout);
+  for (let i = 0; i < count && batch.length < count; i++) {
+    const x = (canvas.width - side) / 2 + ((i % cols) - (cols - 1) / 2) * cell;
+    const y = (canvas.height - side) / 2 + (Math.floor(i / cols) - (rows - 1) / 2) * cell;
+    regionCtx.fillStyle = 'white';
+    regionCtx.fillRect(0, 0, zoom, zoom);
+    regionCtx.drawImage(canvas, x, y, side, side, 0, 0, zoom, zoom);
+    const results = await readBarcodes(regionCtx.getImageData(0, 0, zoom, zoom), {
+      formats: ['QRCode'],
+      tryHarder: true,
+    });
+    if (signal.aborted) return;
+    for (const { bytes } of results) {
+      if (
+        bytes.length &&
+        !batch.some((b) => b.length === bytes.length && b.every((v, j) => v === bytes[j]))
+      ) {
+        batch.push(bytes);
+      }
+    }
+  }
+}
+
+function handleBytes(bytes: Uint8Array): { seq?: number; container?: Uint8Array } | undefined {
   const kind = classifyPayload(bytes);
   if (kind === 'manifest') {
     const m = parseManifest(bytes);
@@ -156,14 +216,13 @@ function handleBytes(bytes: Uint8Array): Uint8Array | undefined {
       showStreamHeader(header);
     }
     decoder.addFrame(header.seq, block);
-    updateProgress(decoder, header.seq);
     const container = decoder.assemble();
-    if (!container) return;
+    if (!container) return { seq: header.seq };
     // 文件自身的 SHA-256 无法发现「旧文件 + 新帧头」的组合。
     if (fnv1a(container) !== header.payloadFnv) throw new Error('容器校验失败，请重新接收。');
-    return container;
+    return { seq: header.seq, container };
   } else if (kind === 'file' || kind === 'text') {
-    return bytes;
+    return { container: bytes };
   }
   return;
 }
@@ -191,6 +250,8 @@ function showManifest(m: NonNullable<ReturnType<typeof parseManifest>>) {
   $('mf-name').textContent = m.name;
   $('mf-size').textContent = fmtSize(m.originalSize);
   $('mf-k').textContent = String(m.k);
+  const { rows, cols } = LAYOUT_GRID[m.layout];
+  $('mf-layout').textContent = m.layout === 0 ? '单码' : `${rows}×${cols}（${rows * cols} 码）`;
   $('mf-fps').textContent = `${m.fps} fps`;
   $('mf-est').textContent = fmtDuration(m.estSeconds);
 }
@@ -285,8 +346,8 @@ function updateFpsHint(dec: LTDecoder) {
     hint.style.display = 'none';
     return;
   }
-  const avgFps = dec.framesNew / elapsed;
-  const sendFps = manifest?.fps ?? 0;
+  const avgFps = dec.framesNew / elapsed / codesPerScreen(manifest.layout);
+  const sendFps = manifest.fps;
   if (sendFps > 0 && avgFps < sendFps * 0.7) {
     const recommended = Math.max(1, Math.floor(avgFps * 0.8));
     hint.textContent = `⚠️ 平均解码 ${avgFps.toFixed(1)} fps < 发送 ${sendFps} fps —— 建议发送端降到 ${recommended} fps`;

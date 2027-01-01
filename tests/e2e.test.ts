@@ -97,7 +97,7 @@ describe('LT 喷泉码', () => {
 describe('Manifest', () => {
   it('pack/parse roundtrip', () => {
     const m = {
-      version: 1, payloadType: 0 as 0 | 1, compression: 0 as 0 | 1, codec: 0 as const,
+      version: 1 as const, layout: 0 as const, payloadType: 0 as 0 | 1, compression: 0 as 0 | 1, codec: 0 as const,
       name: 'test.txt', originalSize: 1024, transmittedSize: 1024,
       k: 10, blockLen: 100, sessionId: 42, qrVersion: 20,
       fps: 30, estSeconds: 4, payloadFnv: 12345,

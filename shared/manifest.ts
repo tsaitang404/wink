@@ -8,8 +8,23 @@ import { MANIFEST_MAGIC, checkBlockCount, fnv1a, safeFileName, sourceBlockCount 
 
 export type Codec = 0 | 1 | 2; // 0=黑白 1=四色 2=八色
 
+export const LAYOUT_GRID = [
+  { rows: 1, cols: 1 },
+  { rows: 1, cols: 2 },
+  { rows: 1, cols: 3 },
+  { rows: 2, cols: 2 },
+  { rows: 2, cols: 3 },
+] as const;
+export type Layout = 0 | 1 | 2 | 3 | 4;
+
+export function codesPerScreen(layout: Layout): number {
+  const { rows, cols } = LAYOUT_GRID[layout];
+  return rows * cols;
+}
+
 export interface Manifest {
-  version: number; // 1
+  version: 1 | 2;
+  layout: Layout;
   payloadType: 0 | 1; // 0=file 1=text
   compression: 0 | 1 | 2 | 3;
   codec: Codec;
@@ -28,16 +43,19 @@ export interface Manifest {
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+// v2 只在偏移 8 插入一个布局字节。后面的字段共用同一份布局。
 export function packManifest(m: Manifest): Uint8Array {
+  if (!LAYOUT_GRID[m.layout] || (m.version === 1 && m.layout !== 0)) {
+    throw new RangeError('传输预览布局与版本不匹配。');
+  }
   checkBlockCount(m.k);
   const nameBytes = textEncoder.encode(safeFileName(m.name));
-  const out = new Uint8Array(36 + nameBytes.length);
-  const dv = new DataView(out.buffer);
+  const offset = m.version === 2 ? 1 : 0;
+  const out = new Uint8Array(36 + offset + nameBytes.length);
   out.set(MANIFEST_MAGIC, 0);
-  dv.setUint8(4, m.version);
-  dv.setUint8(5, m.payloadType);
-  dv.setUint8(6, m.compression);
-  dv.setUint8(7, m.codec);
+  out.set([m.version, m.payloadType, m.compression, m.codec], 4);
+  if (offset) out[8] = m.layout;
+  const dv = new DataView(out.buffer, offset);
   dv.setUint16(8, nameBytes.length, true);
   dv.setUint32(10, m.originalSize, true);
   dv.setUint32(14, m.transmittedSize, true);
@@ -48,7 +66,7 @@ export function packManifest(m: Manifest): Uint8Array {
   dv.setUint16(26, m.fps, true);
   dv.setUint32(28, m.estSeconds, true);
   dv.setUint32(32, m.payloadFnv, true);
-  out.set(nameBytes, 36);
+  out.set(nameBytes, 36 + offset);
   return out;
 }
 
@@ -57,18 +75,23 @@ export function parseManifest(bytes: Uint8Array): Manifest | null {
   for (let i = 0; i < MANIFEST_MAGIC.length; i++) {
     if (bytes[i] !== MANIFEST_MAGIC[i]) return null;
   }
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const version = dv.getUint8(4);
-  if (version !== 1) return null;
+  const version = bytes[4];
+  if (version !== 1 && version !== 2) return null;
+  const offset = version === 2 ? 1 : 0;
+  if (bytes.length < 36 + offset) return null;
+  const layout = (offset ? bytes[8] : 0) as Layout;
+  if (!LAYOUT_GRID[layout]) return null;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset + offset, bytes.byteLength - offset);
   const nameLen = dv.getUint16(8, true);
-  if (bytes.length !== 36 + nameLen) return null;
+  if (bytes.length !== 36 + offset + nameLen) return null;
   if (!dv.getUint16(18, true) || !dv.getUint16(20, true)) return null;
   return {
     version,
-    payloadType: dv.getUint8(5) as 0 | 1,
-    compression: dv.getUint8(6) as Manifest['compression'],
-    codec: dv.getUint8(7) as Codec,
-    name: safeFileName(textDecoder.decode(bytes.subarray(36))),
+    layout,
+    payloadType: bytes[5] as 0 | 1,
+    compression: bytes[6] as Manifest['compression'],
+    codec: bytes[7] as Codec,
+    name: safeFileName(textDecoder.decode(bytes.subarray(36 + offset))),
     originalSize: dv.getUint32(10, true),
     transmittedSize: dv.getUint32(14, true),
     k: dv.getUint16(18, true),
@@ -83,6 +106,7 @@ export function parseManifest(bytes: Uint8Array): Manifest | null {
 
 /** 构建 Manifest（发送端用）：算 k/estSeconds */
 export function buildManifest(opts: {
+  layout?: Layout;
   payloadType: 0 | 1;
   compression: Manifest['compression'];
   codec: Codec;
@@ -96,8 +120,10 @@ export function buildManifest(opts: {
   payloadFnv?: number;
 }): Manifest {
   const k = sourceBlockCount(opts.transmittedSize, opts.blockLen);
+  const layout = opts.layout ?? 0;
   return {
-    version: 1,
+    version: layout === 0 ? 1 : 2,
+    layout,
     payloadType: opts.payloadType,
     compression: opts.compression,
     codec: opts.codec,
@@ -109,7 +135,7 @@ export function buildManifest(opts: {
     sessionId: opts.sessionId,
     qrVersion: opts.qrVersion,
     fps: opts.fps,
-    estSeconds: Math.ceil((k * 1.15) / opts.fps),
+    estSeconds: Math.ceil((k * 115) / (100 * opts.fps * codesPerScreen(layout))),
     payloadFnv: opts.payloadFnv ?? 0,
   };
 }
