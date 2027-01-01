@@ -96,6 +96,8 @@ async function run(sender, receiver, samples) {
   const streams = [];
   let camera, failAt, tick, delivered, rejectPlay, checkCamera;
   let now = 0;
+  let configureFocus,
+    supportsPoint = true;
   const errors = [];
   window.setup = (win) => {
     win.fetch = async () => {
@@ -125,11 +127,13 @@ async function run(sender, receiver, samples) {
       doc.getElementById('cam').replaceWith(camera);
       Object.defineProperty(win.navigator, 'mediaDevices', {
         value: {
+          getSupportedConstraints: () => ({ pointsOfInterest: supportsPoint }),
           getUserMedia: async () => {
             if (failAt === 'getUserMedia') throw new Error('getUserMedia');
             // 使用浏览器原生轨道，确保结束时每条轨道都被停止。
             const stream = camera.captureStream(0);
             stream.addTrack(stream.getVideoTracks()[0].clone());
+            configureFocus?.(stream.getVideoTracks()[0]);
             streams.push(stream);
             return stream;
           },
@@ -287,6 +291,182 @@ async function run(sender, receiver, samples) {
     checkReleased();
   }
   failAt = undefined;
+
+  // 对焦仅操作当前轨道，不能等待相机参数返回才继续解码。
+  const view = r('viewfinder');
+  const ring = r('focus-ring');
+  const hint = r('focus-hint');
+  const blank = document.createElement('canvas');
+  const win = camera.ownerDocument.defaultView;
+  const requests = [];
+  const tap = (x, y) => {
+    const b = view.getBoundingClientRect();
+    view.dispatchEvent(
+      new MouseEvent('click', {
+        bubbles: true,
+        detail: 1,
+        clientX: b.left + b.width * x,
+        clientY: b.top + b.height * y,
+      }),
+    );
+  };
+  let apply;
+  configureFocus = (track) => {
+    track.getCapabilities = () => ({
+      focusMode: ['manual', 'single-shot', 'continuous'],
+      width: { max: 4080 },
+      height: { max: 3060 },
+    });
+    track.getSettings = () => ({ focusMode: 'manual', facingMode: 'environment' });
+    track.applyConstraints = async ({ advanced: [options] }) => {
+      requests.push(options);
+      await apply?.(options);
+    };
+  };
+  Object.defineProperty(win.navigator, 'userAgent', {
+    value: 'Android 15; Chrome/159.0',
+    configurable: true,
+  });
+  Object.defineProperty(win.screen, 'orientation', { value: { angle: 0 }, configurable: true });
+  view.getBoundingClientRect = () => ({ left: 15, top: 23, width: 400, height: 300 });
+  await start();
+  check(
+    !view.disabled && requests.length === 1 && requests[0].focusMode === 'continuous',
+    'continuous focus on startup',
+  );
+  now += 2900;
+  await scan(blank);
+  check(hint.hidden, 'premature focus hint');
+  now += 200;
+  await scan(blank);
+  check(!hint.hidden && hint.textContent.includes('点击'), 'missing focus hint');
+  camera.videoWidth = 720;
+  camera.videoHeight = 1280;
+  let resolveFirst;
+  apply = () =>
+    new Promise((resolve) => {
+      resolveFirst = resolve;
+    });
+  tap(0.25, 0.5);
+  const point = requests.at(-1).pointsOfInterest[0];
+  check(point.x === 0.5 && point.y === 0.6875, 'Android portrait point ' + JSON.stringify(point));
+  check(
+    !ring.hidden && ring.style.left === '25%' && ring.style.top === '50%' && hint.hidden,
+    'focus ring placement',
+  );
+  tap(0.4, 0.5);
+  tap(0.75, 0.5);
+  check(requests.length === 2, 'concurrent focus requests');
+  apply = undefined;
+  resolveFirst();
+  await delay(0);
+  check(
+    requests.length === 3 && requests.at(-1).pointsOfInterest[0].y === 0.3125,
+    'latest tap lost',
+  );
+  await until(() => ring.hidden, 'ring timeout');
+  camera.videoWidth = 1280;
+  camera.videoHeight = 720;
+  now += 3100;
+  await scan(blank);
+  check(!hint.hidden, 'hint did not return on blank frame');
+  await scan('preview20');
+  check(hint.hidden, 'hint stayed on preview');
+  let rejectOld;
+  apply = () =>
+    new Promise((_, reject) => {
+      rejectOld = reject;
+    });
+  view.click();
+  check(requests.at(-1).pointsOfInterest[0].x === 0.5, 'keyboard focus');
+  await scan('frame20');
+  done('after preview', true);
+  check(ring.hidden && hint.hidden && view.disabled, 'focus controls after success');
+  // 旧会话的约束晚到失败时，不得关闭重试后的控件或触发回退请求。
+  apply = undefined;
+  await start();
+  const countBeforeReject = requests.length;
+  rejectOld(new Error('track gone'));
+  await delay(0);
+  check(requests.length === countBeforeReject && !view.disabled, 'stale focus rejection');
+  apply = (o) => {
+    if (o.pointsOfInterest) throw new Error('no region');
+  };
+  tap(0.25, 0.5);
+  await delay(0);
+  check(
+    requests.length === countBeforeReject + 2 && !requests.at(-1).pointsOfInterest && ring.hidden,
+    'missing auto fallback',
+  );
+  tap(0.75, 0.5);
+  await delay(0);
+  check(
+    requests.length === countBeforeReject + 3 && !requests.at(-1).pointsOfInterest,
+    'unsupported point retried',
+  );
+  r('stop-btn').click();
+  checkReleased();
+  // Via 可自定义 UA。实机没有 Android / Chrome 标记，仍需把触点转到横向传感器。
+  apply = undefined;
+  Object.defineProperties(win.navigator, {
+    userAgent: { value: 'Mobile Safari', configurable: true },
+    vendor: { value: 'Google Inc.', configurable: true },
+    platform: { value: 'Linux aarch64', configurable: true },
+    maxTouchPoints: { value: 5, configurable: true },
+  });
+  camera.videoWidth = 720;
+  camera.videoHeight = 1280;
+  await start();
+  tap(0.75, 0.25);
+  const via = requests.at(-1).pointsOfInterest[0];
+  check(via.x === 0.39453125 && via.y === 0.3125, 'Via portrait point ' + JSON.stringify(via));
+  r('stop-btn').click();
+  checkReleased();
+  Object.defineProperty(win.navigator, 'platform', { value: 'Linux x86_64', configurable: true });
+  await start();
+  tap(0.75, 0.25);
+  const desktop = requests.at(-1).pointsOfInterest[0];
+  check(desktop.x === 0.75 && desktop.y === 0.39453125, 'unexpected desktop rotation');
+  r('stop-btn').click();
+  checkReleased();
+  delete win.navigator.vendor;
+  delete win.navigator.platform;
+  delete win.navigator.maxTouchPoints;
+  camera.videoWidth = 1280;
+  camera.videoHeight = 720;
+  apply = () => {
+    throw new Error('no focus');
+  };
+  await start();
+  check(view.disabled && hint.hidden, 'focus error should disable controls');
+  await scan('frame20');
+  done('after preview', true);
+  apply = undefined;
+  supportsPoint = false;
+  await start();
+  tap(0.2, 0.7);
+  check(
+    !requests.at(-1).pointsOfInterest && ring.hidden,
+    'fallback should not pretend to focus on point',
+  );
+  camera.srcObject.dispatchEvent(new Event('inactive'));
+  interrupted();
+  check(view.disabled && ring.hidden, 'old focus controls after camera interruption');
+  configureFocus = (track) => {
+    track.getCapabilities = () => {
+      throw new Error('partial API');
+    };
+  };
+  await start();
+  now += 5000;
+  await scan(blank);
+  check(view.disabled && hint.hidden, 'unsupported browser showed focus hint');
+  await scan('frame20');
+  done('after preview', true);
+  configureFocus = undefined;
+  delete view.getBoundingClientRect;
+  delete win.navigator.userAgent;
+  delete win.screen.orientation;
 
   // 外部中断不应留下黑屏或占用相机。旧会话的回调不得干扰重试。
   await start();
@@ -612,7 +792,7 @@ try {
   const error = log.slice(log.indexOf('WINK_FAIL')).slice(0, 800);
   assert.ok(log.includes('WINK_PASS'), log.includes('WINK_FAIL') ? error : log.slice(-800));
   console.log(
-    'Offline browser checks passed: file switch, QR settings, jumps, text, camera release, interruption, retries, previews.',
+    'Offline browser checks passed: file switch, QR settings, jumps, text, tap focus, camera release, interruption, retries, previews.',
   );
   if (process.env.WINK_CLI)
     console.log('Rust CLI → half / octant → ZXing → XZ → SHA-256 and byte comparison passed.');

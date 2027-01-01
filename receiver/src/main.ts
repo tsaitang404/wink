@@ -1,6 +1,7 @@
 // 摄像头 → ZXing → 喷泉解码 → 校验与交付
 import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
 import { watchCamera } from './camera.ts';
+import { enableTapFocus } from './focus.ts';
 import { LTDecoder } from '../../shared/fountain.ts';
 import {
   classifyPayload,
@@ -48,6 +49,7 @@ async function startCamera() {
   const { signal } = session;
   let stream: MediaStream | undefined;
   let frameId: number | undefined;
+  let noteScan: ((found: boolean) => void) | undefined;
 
   function finish(message: string, ok: boolean) {
     if (signal.aborted) return;
@@ -67,7 +69,7 @@ async function startCamera() {
   async function decodeLoop() {
     if (signal.aborted) return;
     try {
-      const container = await scanFrame(signal);
+      const container = await scanFrame(signal, noteScan);
       if (signal.aborted) return;
       if (container) {
         await deliver(container, signal);
@@ -93,6 +95,7 @@ async function startCamera() {
     if (signal.aborted) return;
     await video.play();
     if (signal.aborted) return;
+    noteScan = enableTapFocus(video, stream.getVideoTracks()[0], signal);
     decoder = null;
     multiZeroStreak = 0;
     scanStats.hidden = true;
@@ -112,7 +115,7 @@ async function startCamera() {
   }
 }
 
-async function scanFrame(signal: AbortSignal) {
+async function scanFrame(signal: AbortSignal, noteScan?: (found: boolean) => void) {
   if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
   // 预览码的版本不决定相机中的二维码位置或占比，始终采集完整画面。
   if (canvas.width !== video.videoWidth) canvas.width = video.videoWidth;
@@ -130,6 +133,7 @@ async function scanFrame(signal: AbortSignal) {
     await scanRegions(layout, batch, signal);
     if (signal.aborted) return;
   }
+  noteScan?.(batch.length > 0);
 
   // 同屏只更新一次统计和块网格。首个完整容器立即结束这一批，避免重复交付。
   let lastSeq: number | undefined;

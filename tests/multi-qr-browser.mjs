@@ -23,6 +23,7 @@ async function run(sender, receiver, wasm, version) {
   };
   const queue = [];
   let tick, camera, stream;
+  let focusRequests = 0;
   const binary = Uint8Array.from(atob(wasm), (c) => c.charCodeAt(0));
   await ZXingWASM.prepareZXingModule({ overrides: { wasmBinary: binary }, fireImmediately: true });
   window.setup = (win) => {
@@ -51,7 +52,19 @@ async function run(sender, receiver, wasm, version) {
     camera.currentTime = 0;
     doc.getElementById('cam').replaceWith(camera);
     Object.defineProperty(win.navigator, 'mediaDevices', {
-      value: { getUserMedia: async () => (stream = camera.captureStream(0)) },
+      value: {
+        getSupportedConstraints: () => ({ pointsOfInterest: true }),
+        getUserMedia: async () => {
+          stream = camera.captureStream(0);
+          const [track] = stream.getVideoTracks();
+          track.getCapabilities = () => ({ focusMode: ['continuous'] });
+          track.getSettings = () => ({ focusMode: 'continuous' });
+          track.applyConstraints = async ({ advanced: [options] }) => {
+            if (options.pointsOfInterest) focusRequests++;
+          };
+          return stream;
+        },
+      },
     });
     win.requestAnimationFrame = (cb) => queue.push(cb);
     win.cancelAnimationFrame = () => {
@@ -165,6 +178,28 @@ async function run(sender, receiver, wasm, version) {
     check(!stream.active, 'camera still active after delivery');
     s('stop-btn').click();
   }
+  // 两屏之间点击对焦应复用原相机、预览和解码器。
+  await select(3, 8192);
+  r('start-btn').click();
+  for (let i = 0; i < 300 && !queue.length; i++) await wait();
+  await scan();
+  const original = stream;
+  s('start-btn').click();
+  await scan();
+  check(r('progress-stats').textContent.includes('有效帧 4 '), 'first four frames');
+  r('viewfinder').click();
+  tick();
+  await scan();
+  check(focusRequests === 1 && stream === original && stream.active, 'focus restarted camera');
+  check(r('progress-stats').textContent.includes('有效帧 8 '), 'focus reset decoder');
+  check(r('manifest-card').style.display === 'block', 'focus cleared grid preview');
+  for (let i = 0; i < 50 && queue.length; i++) {
+    tick();
+    await scan();
+  }
+  check(!stream.active && r('verified').hidden === false, 'file verification after focus');
+  check(r('file-list').children.length === 3 && r('focus-ring').hidden, 'delivery after focus');
+  s('stop-btn').click();
   for (const [layout, count] of [1, 2, 3, 4, 6].entries()) {
     await select(layout, 16384);
     s('start-btn').click();

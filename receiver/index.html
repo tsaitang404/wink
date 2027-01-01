@@ -22,6 +22,18 @@
         width: 100%; border-radius: 12px; background: #000;
         display: block; aspect-ratio: 4/3; object-fit: cover;
       }
+      #viewfinder {
+        position: relative; display: block; width: 100%; padding: 0; border: 0;
+        border-radius: 12px; overflow: hidden; background: #000; opacity: 1;
+      }
+      #viewfinder:enabled { cursor: crosshair; touch-action: manipulation; }
+      #viewfinder:focus-visible { outline: 2px solid #b7a6ff; outline-offset: -2px; }
+      #focus-ring {
+        position: absolute; pointer-events: none; width: 48px; height: 48px;
+        transform: translate(-50%, -50%); border: 2px solid #ffdc57; border-radius: 8px;
+        box-shadow: 0 0 2px #111, inset 0 0 2px #111;
+      }
+      #focus-hint { text-align: center; font-size: 13px; color: #ffdc57; padding-top: 6px; }
       #status {
         padding: 12px; text-align: center; color: #bbb; font-size: 14px;
         min-height: 44px; width: 100%;
@@ -106,7 +118,11 @@
     </header>
 
     <div id="video-wrap">
-      <video id="cam" autoplay playsinline muted></video>
+      <button id="viewfinder" type="button" aria-label="相机画面" disabled>
+        <video id="cam" autoplay playsinline muted></video>
+        <span id="focus-ring" aria-hidden="true" hidden></span>
+      </button>
+      <div id="focus-hint" role="status" hidden></div>
     </div>
 
     <div class="btn-row">
