@@ -1,5 +1,6 @@
 // 摄像头 → ZXing → 喷泉解码 → 校验与交付
 import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
+import { watchCamera } from './camera.ts';
 import { LTDecoder } from '../../shared/fountain.ts';
 import {
   classifyPayload,
@@ -16,11 +17,10 @@ const $ = (id: string) => document.getElementById(id)!;
 $('version').textContent = `v${__APP_VERSION__}`;
 const video = $('cam') as HTMLVideoElement;
 const startButton = $('start-btn') as HTMLButtonElement;
+const stopButton = $('stop-btn') as HTMLButtonElement;
 const canvas = document.createElement('canvas');
 const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
 const wasmBinary = Uint8Array.from(atob(__ZXING_READER_BASE64__), (c) => c.charCodeAt(0));
-let stream: MediaStream | null = null;
-let decoding = false;
 let manifest: ReturnType<typeof parseManifest> = null;
 let decoder: LTDecoder | null = null;
 let currentIdentity = '';
@@ -37,8 +37,45 @@ function setStatus(msg: string) {
 }
 
 async function startCamera() {
-  if (decoding || startButton.disabled) return;
+  if (startButton.disabled) return;
   startButton.disabled = true;
+  // 每次启动独立管理轨道、回调和正在进行的异步解码。
+  const session = new AbortController();
+  const { signal } = session;
+  let stream: MediaStream | undefined;
+  let frameId: number | undefined;
+
+  function finish(message: string, ok: boolean) {
+    if (signal.aborted) return;
+    session.abort();
+    if (frameId !== undefined) cancelAnimationFrame(frameId);
+    stream?.getTracks().forEach((track) => track.stop());
+    video.srcObject = null;
+    $('video-wrap').classList.add('hidden');
+    stopButton.hidden = true;
+    startButton.textContent = ok ? '▶ 继续接收' : '▶ 重新接收';
+    startButton.style.display = 'inline-block';
+    startButton.disabled = false;
+    setStatus(message);
+  }
+
+  // 每次只允许一次解码在途。旧会话结束后，异步结果不能再影响新会话。
+  async function decodeLoop() {
+    if (signal.aborted) return;
+    try {
+      const container = await scanFrame(signal);
+      if (signal.aborted) return;
+      if (container) {
+        await deliver(container, signal);
+        finish('✅ 接收完成，可以保存或继续接收', true);
+        return;
+      }
+      frameId = requestAnimationFrame(decodeLoop);
+    } catch (error) {
+      finish(`❌ 接收失败，${(error as Error).message}`, false);
+    }
+  }
+
   try {
     setStatus('正在启动解码器…');
     await prepareZXingModule({ overrides: { wasmBinary }, fireImmediately: true });
@@ -48,7 +85,10 @@ async function startCamera() {
     });
     $('video-wrap').classList.remove('hidden');
     video.srcObject = stream;
+    watchCamera(video, stream, signal, () => finish('⚠️ 摄像头已中断，请重新接收。', false));
+    if (signal.aborted) return;
     await video.play();
+    if (signal.aborted) return;
     decoder = null;
     manifest = null;
     currentIdentity = '';
@@ -57,53 +97,34 @@ async function startCamera() {
     $('fps-hint').style.display = 'none';
     $('result').style.display = 'none';
     startButton.style.display = 'none';
+    stopButton.hidden = false;
+    stopButton.addEventListener('click', () => finish('已停止接收', false), { signal });
     setStatus('等待 wink… 对准发送端的二维码');
-    decoding = true;
-    requestAnimationFrame(decodeLoop);
+    frameId = requestAnimationFrame(decodeLoop);
   } catch (error) {
     finish(`❌ 启动失败，${(error as Error).message}`, false);
   }
 }
 
-function finish(message: string, ok: boolean) {
-  decoding = false;
-  // 隐藏预览不会释放摄像头，启动中途失败时也要停止已获取的轨道。
-  stream?.getTracks().forEach((track) => track.stop());
-  stream = null;
-  video.srcObject = null;
-  $('video-wrap').classList.add('hidden');
-  startButton.textContent = ok ? '▶ 继续接收' : '▶ 重新接收';
-  startButton.style.display = 'inline-block';
-  startButton.disabled = false;
-  setStatus(message);
-}
-
-// 每次只允许一次解码在途。处理完结果再决定是否预约下一帧。
-async function decodeLoop() {
-  if (!decoding) return;
-  try {
-    if (video.readyState >= 2 && video.videoWidth && video.videoHeight) {
-      // 预览码的版本不决定相机中的二维码位置或占比，始终采集完整画面。
-      if (canvas.width !== video.videoWidth) canvas.width = video.videoWidth;
-      if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight;
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const results = await readBarcodes(ctx.getImageData(0, 0, canvas.width, canvas.height), {
-        formats: ['QRCode'],
-        tryHarder: true,
-      });
-      for (const result of results) {
-        await handleBytes(result.bytes);
-        if (!decoding) return;
-      }
-    }
-  } catch (error) {
-    finish(`❌ 接收失败，${(error as Error).message}`, false);
-    return;
+async function scanFrame(signal: AbortSignal) {
+  if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+  // 预览码的版本不决定相机中的二维码位置或占比，始终采集完整画面。
+  if (canvas.width !== video.videoWidth) canvas.width = video.videoWidth;
+  if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight;
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  const results = await readBarcodes(ctx.getImageData(0, 0, canvas.width, canvas.height), {
+    formats: ['QRCode'],
+    tryHarder: true,
+  });
+  if (signal.aborted) return;
+  for (const result of results) {
+    const container = handleBytes(result.bytes);
+    if (container) return container;
   }
-  requestAnimationFrame(decodeLoop);
+  return;
 }
 
-async function handleBytes(bytes: Uint8Array) {
+function handleBytes(bytes: Uint8Array): Uint8Array | undefined {
   const kind = classifyPayload(bytes);
   if (kind === 'manifest') {
     const m = parseManifest(bytes);
@@ -140,13 +161,14 @@ async function handleBytes(bytes: Uint8Array) {
     if (!container) return;
     // 文件自身的 SHA-256 无法发现「旧文件 + 新帧头」的组合。
     if (fnv1a(container) !== header.payloadFnv) throw new Error('容器校验失败，请重新接收。');
-    await deliver(container);
+    return container;
   } else if (kind === 'file' || kind === 'text') {
-    await deliver(bytes);
+    return bytes;
   }
+  return;
 }
 
-async function deliver(container: Uint8Array) {
+async function deliver(container: Uint8Array, signal: AbortSignal) {
   if (classifyPayload(container) === 'text') {
     let text: string;
     try {
@@ -158,9 +180,9 @@ async function deliver(container: Uint8Array) {
   } else {
     const file = await unpackFile(container);
     if (!(await verifyFile(file))) throw new Error('SHA-256 校验失败，文件损坏！');
+    if (signal.aborted) return;
     showResult(file.name, file.type, file.bytes, true);
   }
-  finish('✅ 接收完成，可以保存或继续接收', true);
 }
 
 function showManifest(m: NonNullable<ReturnType<typeof parseManifest>>) {

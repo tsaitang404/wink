@@ -55,7 +55,7 @@
         max-height: 200px; overflow-y: auto; margin-bottom: 10px;
       }
       #media-preview { max-width: 100%; max-height: 240px; border-radius: 8px; margin-bottom: 10px; display: none; }
-      #start-btn { margin: 12px auto; }
+      #start-btn, #stop-btn { margin: 12px auto; }
       .verified { color: #00d48a; font-size: 12px; }
       #block-grid {
         display: flex; flex-wrap: wrap; gap: 2px; margin-top: 8px; max-height: 60px; overflow: hidden;
@@ -111,6 +111,7 @@
 
     <div class="btn-row">
       <button id="start-btn" class="btn">▶ 启动摄像头</button>
+      <button id="stop-btn" class="btn ghost" hidden>停止接收</button>
     </div>
 
     <div id="status">等待启动摄像头…</div>

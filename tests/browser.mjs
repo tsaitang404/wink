@@ -91,7 +91,8 @@ async function run(sender, receiver, samples) {
   };
   const queue = [];
   const streams = [];
-  let camera, failAt, tick, delivered;
+  let camera, failAt, tick, delivered, rejectPlay, checkCamera;
+  let now = 0;
   const errors = [];
   window.setup = (win) => {
     win.fetch = async () => {
@@ -112,9 +113,11 @@ async function run(sender, receiver, samples) {
       camera.width = camera.videoWidth = 1280;
       camera.height = camera.videoHeight = 720;
       camera.readyState = 4;
+      camera.currentTime = 0;
       camera.srcObject = null;
       camera.play = async () => {
         if (failAt === 'play') throw new Error('play');
+        if (failAt === 'pending') return new Promise((_, reject) => (rejectPlay = reject));
       };
       doc.getElementById('cam').replaceWith(camera);
       Object.defineProperty(win.navigator, 'mediaDevices', {
@@ -130,6 +133,18 @@ async function run(sender, receiver, samples) {
         },
       });
       win.requestAnimationFrame = (cb) => queue.push(cb);
+      win.cancelAnimationFrame = () => {
+        queue.length = 0;
+      };
+      win.performance.now = () => now;
+      win.setInterval = (cb) => {
+        check(!checkCamera, 'duplicate camera timer');
+        checkCamera = cb;
+        return 1;
+      };
+      win.clearInterval = () => {
+        checkCamera = undefined;
+      };
     } else {
       win.setInterval = (cb) => {
         tick = cb;
@@ -175,11 +190,22 @@ async function run(sender, receiver, samples) {
   }
   function checkReleased() {
     check(!queue.length && !r('start-btn').disabled, 'idle receiver still running');
+    check(r('stop-btn').hidden, 'stop control still visible');
+    check(!checkCamera, 'camera timer still running');
     check(
       streams.every((stream) => !stream.active),
       'camera still active: ' + r('status').textContent,
     );
     check(camera.srcObject === null, 'camera still attached');
+  }
+  function interrupted() {
+    check(r('status').textContent.includes('摄像头已中断'), 'camera interruption not reported');
+    check(r('video-wrap').classList.contains('hidden'), 'dead camera still visible');
+    check(
+      r('start-btn').textContent.includes('重新接收') && r('start-btn').style.display !== 'none',
+      'missing camera retry',
+    );
+    checkReleased();
   }
   async function scan(source = s('qr')) {
     check(camera.srcObject?.active, 'camera stopped during reception');
@@ -258,6 +284,111 @@ async function run(sender, receiver, samples) {
     checkReleased();
   }
   failAt = undefined;
+
+  // 外部中断不应留下黑屏或占用相机。旧会话的回调不得干扰重试。
+  await start();
+  await scan('preview20');
+  const previous = camera.srcObject;
+  const track = previous.getVideoTracks()[0];
+  const staleFrame = queue[0];
+  track.stop();
+  track.dispatchEvent(new Event('ended'));
+  interrupted();
+  await start();
+  previous.dispatchEvent(new Event('inactive'));
+  await staleFrame();
+  check(queue.length === 1 && camera.srcObject?.active, 'stale camera affected retry');
+  await scan('frame20');
+  done('after preview', true);
+
+  failAt = 'pending';
+  r('start-btn').click();
+  await until(() => rejectPlay, 'pending play');
+  camera.srcObject.dispatchEvent(new Event('inactive'));
+  interrupted();
+  failAt = undefined;
+  await start();
+  rejectPlay(new Error('old play rejected'));
+  await delay(0);
+  check(camera.srcObject?.active, 'late play rejection closed new camera');
+  camera.dispatchEvent(new Event('error'));
+  interrupted();
+
+  // 即使没有 ended 通知，也能识别轨道已停止或前台视频不再更新。
+  await start();
+  camera.srcObject.getTracks().forEach((t) => t.stop());
+  checkCamera?.();
+  interrupted();
+  await start();
+  for (let i = 0; i < 15; i++) {
+    now += 1000;
+    camera.currentTime++;
+    checkCamera();
+  }
+  check(camera.srcObject?.active, 'waiting for QR treated as camera failure');
+  const doc = camera.ownerDocument;
+  Object.defineProperty(doc, 'hidden', { value: true, configurable: true });
+  now += 30000;
+  checkCamera();
+  delete doc.hidden;
+  doc.dispatchEvent(new Event('visibilitychange'));
+  checkCamera();
+  check(camera.srcObject?.active, 'background time counted as a stall');
+  now += 2000;
+  checkCamera();
+  check(camera.srcObject?.active, 'brief stall closed camera');
+  now += 4000;
+  checkCamera();
+  interrupted();
+
+  // 有帧回调时以真实视频帧为准。播放时间继续走也可能只是静音的黑帧。
+  let onFrame;
+  camera.requestVideoFrameCallback = (cb) => {
+    onFrame = cb;
+    return 42;
+  };
+  camera.cancelVideoFrameCallback = (id) => {
+    check(id === 42, 'wrong video callback cancelled');
+    onFrame = undefined;
+  };
+  await start();
+  for (let i = 0; i < 8; i++) {
+    now += 1000;
+    onFrame();
+    checkCamera();
+  }
+  for (const t of camera.srcObject.getTracks()) Object.defineProperty(t, 'muted', { value: true });
+  now += 6000;
+  onFrame();
+  checkCamera();
+  interrupted();
+  check(!onFrame, 'video frame callback leaked');
+
+  // 校验已开始时丢失相机，迟到的校验结果不能交付文件或结束新会话。
+  const subtle = camera.ownerDocument.defaultView.crypto.subtle;
+  const digest = subtle.digest.bind(subtle);
+  let resumeDigest;
+  subtle.digest = async (...args) => {
+    await new Promise((resolve) => (resumeDigest = resolve));
+    return digest(...args);
+  };
+  await start();
+  const countBefore = r('file-list').children.length;
+  const decoding = scan('frame20');
+  await until(() => resumeDigest, 'pending digest');
+  camera.dispatchEvent(new Event('ended'));
+  interrupted();
+  await start();
+  resumeDigest();
+  await decoding;
+  subtle.digest = digest;
+  check(r('file-list').children.length === countBefore, 'late scan delivered after interruption');
+  check(queue.length === 1 && camera.srcObject?.active, 'late digest closed new camera');
+
+  check(!r('stop-btn').hidden, 'missing manual stop');
+  r('stop-btn').click();
+  checkReleased();
+  check(r('status').textContent === '已停止接收', 'manual stop reported as failure');
 
   await choose('文本片段', 'still a file');
   s('start-btn').click();
@@ -465,7 +596,7 @@ try {
   const error = log.slice(log.indexOf('WINK_FAIL')).slice(0, 800);
   assert.ok(log.includes('WINK_PASS'), log.includes('WINK_FAIL') ? error : log.slice(-800));
   console.log(
-    'Offline browser checks passed: file switch, QR settings, jumps, text, camera release, retries, previews.',
+    'Offline browser checks passed: file switch, QR settings, jumps, text, camera release, interruption, retries, previews.',
   );
   if (process.env.WINK_CLI)
     console.log('Rust CLI → half / octant → ZXing → XZ → SHA-256 and byte comparison passed.');
