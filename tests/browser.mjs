@@ -1,0 +1,440 @@
+// 在无网络的 Chrome 中运行两个实际单页产物。只替换相机和时钟，二维码编解码走生产代码。
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import assert from 'node:assert/strict';
+import QRCode from 'qrcode';
+import { packFile } from '../shared/container.ts';
+import { buildManifest, packManifest } from '../shared/manifest.ts';
+import { fnv1a } from '../shared/protocol.ts';
+import { FrameStream } from '../sender-web/src/frame-stream.ts';
+
+function loadApp(name) {
+  const html = readFileSync(name + '/dist/index.html', 'utf8');
+  assert.doesNotMatch(html, /<script\b[^>]*\bsrc=|<link\b[^>]*\.css/i);
+  return html.replace('</body>', '<script>parent.setup(window)</script></body>');
+}
+
+async function fixtures(dir) {
+  const qr = (data, version) =>
+    QRCode.toDataURL([{ data, mode: 'byte' }], {
+      version,
+      width: 560,
+      margin: 4,
+      errorCorrectionLevel: 'L',
+    });
+  const content = new TextEncoder().encode('after preview');
+  const { container } = await packFile('test.txt', 'text/plain', content);
+  const samples = { benchmark: Boolean(process.env.WINK_BENCH) };
+  for (const version of [15, 20, 27]) {
+    const stream = new FrameStream(container, version, 7);
+    samples['preview' + version] = await qr(
+      packManifest(
+        buildManifest({
+          name: 'test.txt',
+          payloadType: 0,
+          compression: 0,
+          codec: 0,
+          originalSize: content.length,
+          transmittedSize: container.length,
+          blockLen: stream.encoder.blockLen,
+          sessionId: 7,
+          qrVersion: version,
+          fps: 30,
+          payloadFnv: fnv1a(container),
+        }),
+      ),
+    );
+    samples['frame' + version] = await qr(stream.frame(0), version);
+  }
+  const mixed = new FrameStream(container, 15, 7).frame(0);
+  mixed[16] ^= 1;
+  samples.mixed = await qr(mixed);
+  const bad = container.slice();
+  bad[17] ^= 1;
+  samples.badFile = await qr(new FrameStream(bad, 15, 8).frame(0));
+  samples.badText = await qr(new TextEncoder().encode('WNKT only text'));
+  if (process.env.WINK_CLI) {
+    const file = join(dir, 'sample.txt');
+    samples.original = 'Rust to browser · 压缩测试\n'.repeat(500);
+    writeFileSync(file, samples.original);
+    samples.terminal = [];
+    for (const [args, mode, width, height] of [
+      [[], 'half', 61, 31], // 管道即使继承 VTE_VERSION 也不得探测或输出八分砖
+      [['--render', 'half', '-v15'], 'half', 81, 41],
+      [['--render', 'octant'], 'octant', 51, 26],
+    ]) {
+      const output = execFileSync(process.env.WINK_CLI, [file, ...args], {
+        input: ' q\nq',
+        encoding: 'utf8',
+        timeout: 5000,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, TERM: 'xterm-256color', VTE_VERSION: '8403' },
+      });
+      assert.ok(!output.includes('\x1b[>q'), 'probe leaked into a pipe');
+      const preview = output.split('\x1b[?1049h')[0];
+      const frame = output.split('\x1b[H')[1].split('\x1b[K')[0];
+      const rows = frame.split('\n').slice(0, -1);
+      assert.equal(rows.length, height);
+      assert.ok(rows.every((line) => [...line].length === width));
+      samples.terminal.push({ mode, preview, frame });
+    }
+  }
+  return samples;
+}
+
+// 此函数在测试 HTML 中执行，两个 iframe 各自拥有独立的 DOM 和模块状态。
+async function run(sender, receiver, samples) {
+  const check = (ok, message) => {
+    if (!ok) throw new Error(message);
+  };
+  const queue = [];
+  let camera, tick, delivered;
+  const errors = [];
+  window.setup = (win) => {
+    win.fetch = async () => {
+      errors.push('unexpected fetch');
+      throw new Error('offline');
+    };
+    win.addEventListener('error', (e) => errors.push(e.message));
+    win.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason)));
+    const doc = win.document;
+    if (doc.getElementById('cam')) {
+      const makeURL = win.URL.createObjectURL.bind(win.URL);
+      win.URL.createObjectURL = (blob) => {
+        delivered = blob;
+        return makeURL(blob);
+      };
+      camera = doc.createElement('canvas');
+      camera.id = 'cam';
+      camera.width = camera.videoWidth = 1280;
+      camera.height = camera.videoHeight = 720;
+      camera.readyState = 4;
+      camera.play = async () => {};
+      doc.getElementById('cam').replaceWith(camera);
+      Object.defineProperty(win.navigator, 'mediaDevices', {
+        value: { getUserMedia: async () => ({ active: true }) },
+      });
+      win.requestAnimationFrame = (cb) => queue.push(cb);
+    } else {
+      win.setInterval = (cb) => {
+        tick = cb;
+        return 1;
+      };
+      win.clearInterval = () => {
+        tick = null;
+      };
+    }
+  };
+
+  function mount(html) {
+    return new Promise((resolve) => {
+      const iframe = document.createElement('iframe');
+      iframe.onload = () => resolve((id) => iframe.contentDocument.getElementById(id));
+      iframe.srcdoc = html;
+      document.body.appendChild(iframe);
+    });
+  }
+
+  const s = await mount(sender);
+  const r = await mount(receiver);
+  const delay = (n) => new Promise((resolve) => setTimeout(resolve, n));
+  async function until(test, label) {
+    for (let i = 0; i < 300; i++) {
+      if (test()) return;
+      await delay(10);
+    }
+    throw new Error(
+      label + ' ' + s('status').textContent + ' / ' + r('status').textContent + ' ' + errors,
+    );
+  }
+  async function start() {
+    r('start-btn').click();
+    r('start-btn').click();
+    await until(() => queue.length, 'camera start');
+    check(queue.length === 1, 'multiple decode loops');
+  }
+  async function scan(source = s('qr')) {
+    if (typeof source === 'string') {
+      const img = new Image();
+      img.src = samples[source];
+      await img.decode();
+      source = img;
+    }
+    const ctx = camera.getContext('2d');
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, 1280, 720);
+    ctx.drawImage(source, (1280 - source.width) / 2, (720 - source.height) / 2);
+    check(queue.length === 1, 'missing or duplicated animation frame');
+    await queue.shift()();
+  }
+  function done(text, verified) {
+    check(!queue.length && !r('start-btn').disabled, 'idle receiver still running');
+    check(r('result').style.display === 'block', 'missing result: ' + r('status').textContent);
+    check(r('text-preview').textContent === text, 'wrong payload');
+    check(r('verified').hidden === !verified, 'incorrect SHA-256 badge');
+  }
+  function drop(file) {
+    const event = new Event('drop', { bubbles: true });
+    Object.defineProperty(event, 'dataTransfer', { value: { files: [file] } });
+    s('qr').dispatchEvent(event);
+  }
+  async function choose(name, value) {
+    drop(new File([value], name, { type: 'text/plain' }));
+    await until(() => s('start-btn').style.display === 'inline-block', 'file selection');
+  }
+  async function paste(text) {
+    s('qr').ownerDocument.defaultView.prompt = () => text;
+    s('paste-btn').click();
+    await delay(0);
+  }
+
+  check(!s('seq-slider') && !r('frame-progress') && !r('progress-fill'), 'obsolete progress bar');
+  check(getComputedStyle(r('progress-stats')).fontSize === '12px', 'receiver stats CSS missing');
+  check(s('qr-size').value === '20', 'default version');
+  await choose('a', 'ABC');
+  s('start-btn').click();
+  s('stop-btn').click();
+  await choose('b', 'DEF');
+  const address = s('qr').toDataURL();
+  s('block-input').value = '0';
+  s('block-start').click();
+  check(
+    s('stream-controls').style.display === 'none' && s('qr').toDataURL() === address,
+    'old encoder reachable after changing files',
+  );
+  s('start-btn').click();
+  check(s('qr-size').disabled && s('fps').disabled, 'settings must be locked');
+  s('qr-size').value = '40';
+  s('qr-size').dispatchEvent(new Event('input'));
+  tick();
+  await start();
+  await scan();
+  done('DEF', true);
+  check(r('file-meta').textContent.startsWith('b ·'), 'wrong file label');
+  s('frame-input').value = '42';
+  s('frame-start').click();
+  check(!tick && s('seq-label').textContent.includes('#42'), 'frame jump');
+  s('block-start').click();
+  s('qr').click();
+  check(tick, 'resume');
+  s('stop-btn').click();
+  check(!s('qr-size').disabled && !tick, 'stop');
+  s('qr-size').value = '20';
+
+  await choose('文本片段', 'still a file');
+  s('start-btn').click();
+  await start();
+  await scan();
+  done('still a file', true);
+
+  let release;
+  const slow = new File(['abc'], 'slow');
+  slow.arrayBuffer = () =>
+    new Promise((resolve) => {
+      release = resolve;
+    });
+  drop(slow);
+  await paste('你好 wink');
+  release(new ArrayBuffer(3));
+  await delay(20);
+  check(!tick && s('start-btn').style.display === 'none', 'late file replaced snippet');
+  await start();
+  await scan();
+  done('你好 wink', false);
+
+  const text = 'x'.repeat(3000);
+  await paste(text);
+  s('start-btn').click();
+  await start();
+  for (let i = 0; queue.length && i < 100; i++) {
+    await scan();
+    tick();
+  }
+  done(text, false);
+
+  for (const [name, error] of [
+    ['badText', '文本'],
+    ['badFile', 'SHA-256'],
+    ['mixed', '容器'],
+  ]) {
+    await start();
+    const count = r('file-list').children.length;
+    await scan(name);
+    check(
+      !queue.length &&
+        r('result').style.display === 'none' &&
+        r('file-list').children.length === count,
+      'bad payload delivered: ' + name,
+    );
+    check(
+      r('status').textContent.includes(error) &&
+        !r('start-btn').disabled &&
+        r('start-btn').style.display !== 'none',
+      'missing retry: ' + name,
+    );
+  }
+  for (const version of [15, 20, 27]) {
+    await start();
+    await scan('preview' + version);
+    check(r('manifest-card').style.display === 'block', 'missing preview');
+    await scan('frame' + version);
+    done('after preview', true);
+  }
+  if (samples.terminal) {
+    // 从 Unicode 码点反查八分区。跳过 26 个已有编码的图案，按码点而非 UTF-16 单元计宽。
+    const octants = new Map([
+      [' ', 0],
+      ['\u{1cea8}', 1],
+      ['\u{1ceab}', 2],
+      ['\u{1fb82}', 3],
+      ['▘', 5],
+      ['▝', 10],
+      ['▀', 15],
+      ['\u{1fbe6}', 20],
+      ['\u{1fbe7}', 40],
+      ['\u{1fb85}', 63],
+      ['\u{1cea3}', 64],
+      ['▖', 80],
+      ['▌', 85],
+      ['▞', 90],
+      ['▛', 95],
+      ['\u{1cea0}', 128],
+      ['▗', 160],
+      ['▚', 165],
+      ['▐', 170],
+      ['▜', 175],
+      ['▂', 192],
+      ['▄', 240],
+      ['▙', 245],
+      ['▟', 250],
+      ['▆', 252],
+      ['█', 255],
+    ]);
+    const predefined = new Set(octants.values());
+    let cp = 0x1cd00;
+    for (let mask = 0; mask < 256; mask++) {
+      if (!predefined.has(mask)) octants.set(String.fromCodePoint(cp++), mask);
+    }
+    function ansiCanvas(text, mode) {
+      const rows = text.replace(/\n$/, '').split('\n');
+      const octant = mode === 'octant';
+      const w = octant ? 2 : 1;
+      const h = octant ? 4 : 2;
+      const pixels = document.createElement('canvas');
+      pixels.width = ([...rows[0]].length * w + 8) * 6;
+      pixels.height = (rows.length * h + 8) * 6;
+      const ctx = pixels.getContext('2d');
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, pixels.width, pixels.height);
+      ctx.fillStyle = 'black';
+      rows.forEach((row, y) =>
+        [...row].forEach((c, x) => {
+          const mask = octant ? octants.get(c) : ' ▀▄█'.indexOf(c);
+          check(mask >= 0, 'unknown terminal glyph');
+          for (let i = 0; i < h * w; i++) {
+            if (mask & (1 << i))
+              ctx.fillRect(24 + 6 * (x * w + (i % w)), 24 + 6 * (y * h + Math.floor(i / w)), 6, 6);
+          }
+        }),
+      );
+      return pixels;
+    }
+    for (const { mode, preview, frame } of samples.terminal) {
+      await start();
+      await scan(ansiCanvas(preview, mode));
+      check(
+        r('manifest-card').style.display === 'block' &&
+          r('mf-name').textContent === 'sample.txt' &&
+          r('mf-k').textContent === '1',
+        'CLI preview ' + mode,
+      );
+      delivered = undefined;
+      await scan(ansiCanvas(frame, mode));
+      check(
+        !queue.length && !r('verified').hidden && (await delivered?.text()) === samples.original,
+        'CLI ' + mode + ' → XZ → browser: ' + r('status').textContent,
+      );
+    }
+  }
+  if (samples.benchmark) {
+    // 不对 CI 机器速度设阈值。与审查时相同，测试 v27 的未压缩文件。
+    s('qr-size').value = '27';
+    drop(new File([new Uint8Array(32 * 1024 * 1024)], 'sample.zip', { type: 'application/zip' }));
+    await until(() => s('start-btn').style.display === 'inline-block', 'benchmark load');
+    s('start-btn').click();
+    const times = [];
+    for (let i = 0; i < 12; i++) {
+      const before = performance.now();
+      tick();
+      times.push(performance.now() - before);
+    }
+    times.sort((a, b) => a - b);
+    console.log('WINK_BENCH ' + ((times[5] + times[6]) / 2).toFixed(1) + ' ms');
+  }
+  check(!errors.length, errors.join(', '));
+}
+
+const dir = mkdtempSync(resolve('node_modules', '.wink-browser-'));
+try {
+  const args = JSON.stringify([
+    loadApp('sender-web'),
+    loadApp('receiver'),
+    await fixtures(dir),
+  ]).replaceAll('<', '\\u003c');
+  const path = join(dir, 'check.html');
+  const source =
+    '(' +
+    run.toString() +
+    ')(...' +
+    args +
+    ')' +
+    '.then(() => console.log("WINK_PASS"), e => console.error("WINK_FAIL " + e.stack))';
+  writeFileSync(path, '<!doctype html><meta charset="utf-8"><body><script>' + source + '</script>');
+  const chrome =
+    process.env.CHROME_BIN ||
+    (existsSync('/usr/bin/google-chrome-stable')
+      ? '/usr/bin/google-chrome-stable'
+      : 'google-chrome');
+  const child = spawn(
+    chrome,
+    [
+      '--headless',
+      '--enable-logging=stderr',
+      '--disable-gpu',
+      '--no-first-run',
+      '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-extensions',
+      '--host-resolver-rules=MAP * ~NOTFOUND',
+      '--user-data-dir=' + join(dir, 'profile'),
+      pathToFileURL(path).href,
+    ],
+    {
+      env: { ...process.env, HOME: dir, TMPDIR: dir, XDG_CONFIG_HOME: dir, XDG_CACHE_HOME: dir },
+      stdio: ['ignore', 'ignore', 'pipe'],
+      timeout: 30000,
+    },
+  );
+  let log = '';
+  child.stderr.on('data', (data) => {
+    log += data;
+    if (/WINK_(PASS|FAIL)/.test(log)) child.kill();
+  });
+  await new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  const error = log.slice(log.indexOf('WINK_FAIL')).slice(0, 800);
+  assert.ok(log.includes('WINK_PASS'), log.includes('WINK_FAIL') ? error : log.slice(-800));
+  console.log(
+    'Offline browser checks passed: file switch, QR settings, jumps, text, retries, previews.',
+  );
+  if (process.env.WINK_CLI)
+    console.log('Rust CLI → half / octant → ZXing → XZ → SHA-256 and byte comparison passed.');
+  if (process.env.WINK_BENCH)
+    console.log('32 MiB v27 median:', log.match(/WINK_BENCH ([\d.]+ ms)/)[1]);
+} finally {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+}

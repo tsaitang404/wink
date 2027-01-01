@@ -1,11 +1,12 @@
 {
   "name": "wink",
-  "version": "0.9.17",
+  "version": "0.9.18",
   "private": true,
   "type": "module",
   "description": "眨眼式光学文件传输：屏幕/终端对摄像头眨眼传文件，无网络",
   "scripts": {
     "test": "node --import tsx --test tests/*.test.ts",
+    "test:browser": "node --import tsx tests/browser.mjs",
     "gen-vectors": "node --import tsx scripts/gen-vectors.ts",
     "typecheck": "tsc --noEmit",
     "dev:receiver": "vite --config receiver/vite.config.ts",

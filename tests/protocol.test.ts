@@ -23,7 +23,8 @@ test('parseFrame rejects bad frames', () => {
   const bad = new Uint8Array(20 + 64);
   bad[0] = 0x00; // 错 magic
   assert.equal(parseFrame(bad), null);
-  const zeroK = packFrame({ sessionId: 1, seq: 0, k: 0, blockLen: 64, totalLen: 512, payloadFnv: 0 }, new Uint8Array(64));
+  const zeroK = packFrame({ sessionId: 1, seq: 0, k: 8, blockLen: 64, totalLen: 512, payloadFnv: 0 }, new Uint8Array(64));
+  new DataView(zeroK.buffer).setUint16(8, 0, true);
   assert.equal(parseFrame(zeroK), null); // k=0 非法
 });
 
@@ -49,19 +50,13 @@ test('packFile/unpackFile roundtrip (no gzip)', async () => {
 });
 
 // T10b: packFile 压缩分支（文本大文件）
-// Node 环境 lzma-wasm 不可用 → 降级不压缩；浏览器环境压缩为 xz
-test('packFile compression branch (xz or graceful fallback)', async () => {
+test('packFile uses the actual XZ module and recovers compressed data', async () => {
   const text = 'wink blink data '.repeat(200); // ~3200B 高度可压缩
   const bytes = new TextEncoder().encode(text);
   const packed = await packFile('data.txt', 'text/plain', bytes);
-  // 压缩可用：压缩后更小；不可用（Node 无 lzma-wasm）：原样但往返一致
-  assert.ok(
-    packed.compression === 'xz' || packed.compression === 'none',
-    `compression=${packed.compression}`,
-  );
-  if (packed.compression === 'xz') {
-    assert.ok(packed.transmittedSize < bytes.length);
-  }
+  assert.equal(packed.compression, 'xz');
+  assert.equal(packed.container[4], 3);
+  assert.ok(packed.transmittedSize < bytes.length);
   const unpacked = await unpackFile(packed.container);
   assert.deepEqual(unpacked.bytes, bytes);
   assert.equal(await verifyFile(unpacked), true);

@@ -35,10 +35,6 @@
       #manifest-card .row { display: flex; justify-content: space-between; font-size: 13px; padding: 2px 0; }
       #manifest-card .row span:last-child { color: #ccc; }
       #progress-wrap { display: none; width: calc(100% - 32px); max-width: 480px; margin: 8px auto; }
-      #progress-bar {
-        width: 100%; height: 10px; background: #2a2a2a; border-radius: 5px; overflow: hidden;
-      }
-      #progress-fill { height: 100%; width: 0; background: linear-gradient(90deg, #7c5cff, #00d4ff); transition: width 0.3s; }
       #progress-stats { font-size: 12px; color: #999; text-align: center; padding: 6px; }
       #result {
         display: none; width: calc(100% - 32px); max-width: 480px; margin: 8px auto;
@@ -71,10 +67,8 @@
         padding: 4px; background: #161616; border-radius: 6px;
         width: 100%; overflow: hidden;
       }
-      #frame-timeline .ft { flex: 1 1 0; min-width: 2px; height: 14px; border-radius: 1px; background: #333; }
+      #frame-timeline .ft { flex: 0 1 6px; min-width: 2px; height: 8px; border-radius: 1px; background: #333; }
       #frame-timeline .ft.got { background: #2ecc71; }
-      #frame-timeline .ft.partial { background: #e67e22; }
-      #frame-timeline .ft-pct { flex: 0 0 auto; margin-left: 6px; font-size: 11px; color: #2ecc71; align-self: center; min-width: 32px; text-align: right; }
       #block-grid {
         display: grid; gap: 2px; padding: 6px; background: #161616;
         border-radius: 8px; max-height: 140px; overflow-y: auto;
@@ -131,16 +125,16 @@
     </div>
 
     <div id="progress-wrap">
-      <div class="progress-bar" id="frame-progress"><div class="progress-fill" id="progress-fill"></div></div>
       <div class="progress-stats" id="progress-stats">等待传输…</div>
       <div class="fps-hint" id="fps-hint"></div>
+      <div class="block-title">最近帧（绿为收到，灰为缺失） <span id="frame-label"></span></div>
       <div id="frame-timeline" title="帧接收时间线：绿色=已收到"></div>
       <div class="block-title">块状态（点击查看块号）</div>
       <div id="block-grid"></div>
     </div>
 
     <div id="result">
-      <h3>✅ 接收完成 <span class="verified">· SHA-256 已校验</span></h3>
+      <h3>✅ 接收完成 <span class="verified" id="verified" hidden>· SHA-256 已校验</span></h3>
       <div id="text-preview" style="display:none"></div>
       <img id="media-preview" />
       <video id="media-video" controls style="display:none;max-width:100%;max-height:240px;border-radius:8px;margin-bottom:10px"></video>

@@ -8,7 +8,7 @@
 //
 // Rust 端必须逐位复现（golden 向量断言锁定）。
 
-import { splitmix32 } from './protocol';
+import { sourceBlockCount, splitmix32 } from './protocol';
 
 const LN2 = 0.6931471805599453;
 const SOLITON_C = 0.1;
@@ -119,7 +119,7 @@ export class LTEncoder {
   private readonly cdf: Float64Array;
 
   constructor(payload: Uint8Array, readonly blockLen: number, readonly sessionId: number) {
-    this.k = Math.max(1, Math.ceil(payload.length / blockLen));
+    this.k = sourceBlockCount(payload.length, blockLen);
     this.words = Math.ceil(blockLen / 4);
     this.blocks = new Uint32Array(this.k * this.words);
     const bytes = new Uint8Array(this.blocks.buffer);
@@ -200,6 +200,9 @@ export class LTDecoder {
     readonly sessionId: number,
     readonly totalLen: number,
   ) {
+    if (k !== sourceBlockCount(totalLen, blockLen)) {
+      throw new RangeError('块数与容器长度不一致。');
+    }
     this.words = Math.ceil(blockLen / 4);
     this.cdf = solitonCdf(k);
     this.solved = new Array<Uint32Array | null>(k).fill(null);

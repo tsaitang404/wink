@@ -4,7 +4,7 @@ wink 光学文件传输协议：屏幕/终端对镜头 wink 传文件。
 
 **设计原则**：
 - 单向信道，无反向通道，无握手
-- 喷泉码（LT）：接收端收集任意 ~1.15K 个不同帧即可重建，丢帧只损失时间
+- 喷泉码（LT）：发送端持续生成帧，接收端以解出全部 K 个源块为完成条件
 - 自描述帧：接收端可中途锁定，发送端重启自动重置
 - 跨语言确定性：TS（接收端/网页发送端）与 Rust（终端发送端）必须逐位一致
 
@@ -26,6 +26,8 @@ wink 光学文件传输协议：屏幕/终端对镜头 wink 传文件。
 **streamIdentity** = `sessionId:k:blockLen:totalLen:payloadFnv`
 接收端锁流靠它，任何字段不一致就重置。
 
+发送前按完整容器计算 `k = ceil(totalLen / blockLen)`。块数超过 65535 时须调整块长或减小载荷。接收端完成重建后先核对整个容器的 `payloadFnv`，文件还须核对解压后原始字节的 SHA-256。
+
 ## 2. 文件容器 Container
 
 | 偏移 | 大小 | 字段 |
@@ -39,9 +41,9 @@ wink 光学文件传输协议：屏幕/终端对镜头 wink 传文件。
 | 17 | 32 | sha256（原始字节） |
 | 49 | nameLen | 文件名 |
 | 49+nameLen | typeLen | MIME |
-| 49+nameLen+typeLen | transmittedSize | 文件字节（或 gzip） |
+| 49+nameLen+typeLen | transmittedSize | 原始或压缩后的文件字节 |
 
-容器总长 = `49 + nameLen + typeLen + transmittedSize`。gzip 仅当 `compressed+64 < original` 且类型非预压缩。
+容器总长 = `49 + nameLen + typeLen + transmittedSize`。发送端对至少 768 字节的文件尝试 XZ，仅当 `compressed+64 < original` 时使用压缩结果。网页端跳过已知预压缩类型。
 
 ## 3. 文本容器 Text Snippet
 
@@ -50,6 +52,8 @@ wink 光学文件传输协议：屏幕/终端对镜头 wink 传文件。
 | 0 | 4 | magic `"WNKT"` |
 | 4 | u32 | len（UTF-8，≤ 4MB） |
 | 8 | len | 文本 |
+
+完整的 WNKT 容器至多 2953 字节时可直接放入单个二维码。该容器不含 SHA-256。
 
 ## 4. 元信息帧 Manifest
 
@@ -77,7 +81,7 @@ wink 光学文件传输协议：屏幕/终端对镜头 wink 传文件。
 ## 5. 喷泉码参数
 
 - 分布：robust-soliton，C=0.1，δ=0.5
-- 冗余：1.15×（需求帧 = ceil(k × 1.15)）
+- 预览耗时按 1.15 × K 帧估算，实际帧数没有固定上限
 - PRNG：splitmix32（确定性，u32 整数）
 - dlog：确定性自然对数（纯 IEEE-754 运算，不用 libm）
 

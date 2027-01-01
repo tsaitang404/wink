@@ -61,6 +61,10 @@ jobs:
         with:
           node-version: 22
       - run: npm ci || npm install
-      - run: npx vite build --config sender-web/vite.config.ts
-        working-directory: .
-      - run: test -f sender-web/dist/index.html && echo "sender HTML built OK"
+      - run: npm run build:all
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked --manifest-path sender-cli/Cargo.toml
+      - run: python3 tests/cli_pty.py sender-cli/target/debug/wink
+      - run: npm run test:browser
+        env:
+          WINK_CLI: sender-cli/target/debug/wink

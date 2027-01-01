@@ -39,8 +39,9 @@ jobs:
         with:
           node-version: 22
       - run: npm ci || npm install
-      - run: npx vite build --config sender-web/vite.config.ts
-      - run: npx vite build --config receiver/vite.config.ts
+      - run: npm run build:all
+      - name: Verify standalone HTML files offline
+        run: npm run test:browser
       - name: Upload web artifacts
         uses: actions/upload-artifact@v4
         with:

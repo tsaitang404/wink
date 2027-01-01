@@ -23,6 +23,20 @@ export const MAX_FILE_LABEL = `${MAX_FILE_BYTES / 1024 / 1024} MB`;
 export const MAX_SOURCE_BLOCKS = 0xffff;
 export const MAX_SNIPPET_BYTES = 4 * 1024 * 1024;
 
+export function checkBlockCount(k: number): number {
+  if (!Number.isInteger(k) || k < 1 || k > MAX_SOURCE_BLOCKS) {
+    throw new RangeError(`块数必须在 1–${MAX_SOURCE_BLOCKS} 之间，请增大二维码版本或缩小文件。`);
+  }
+  return k;
+}
+
+export function sourceBlockCount(totalLen: number, blockLen: number): number {
+  if (!Number.isInteger(blockLen) || blockLen < 1 || blockLen > 0xffff) {
+    throw new RangeError('无效的块长。');
+  }
+  return checkBlockCount(Math.ceil(totalLen / blockLen));
+}
+
 // ─────────────────────────────────────────────
 // FNV-1a（纯 u32 整数运算，与 Rust wrapping 一致）
 // ─────────────────────────────────────────────
@@ -69,6 +83,10 @@ export interface FrameHeader {
 }
 
 export function packFrame(h: FrameHeader, block: Uint8Array): Uint8Array {
+  checkBlockCount(h.k);
+  if (block.length !== h.blockLen || h.blockLen < 1 || h.blockLen > 0xffff) {
+    throw new RangeError('帧头和数据块长度不一致。');
+  }
   const out = new Uint8Array(HEADER_LEN + block.length);
   const dv = new DataView(out.buffer);
   dv.setUint8(0, FRAME_MAGIC);
@@ -98,6 +116,7 @@ export function parseFrame(
     payloadFnv: dv.getUint32(16, true),
   };
   if (header.k === 0 || header.blockLen === 0 || header.totalLen === 0) return null;
+  if (header.totalLen > MAX_SOURCE_BLOCKS * header.blockLen) return null;
   if (bytes.length !== HEADER_LEN + header.blockLen) return null;
   return { header, block: bytes.subarray(HEADER_LEN) };
 }

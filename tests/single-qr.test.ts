@@ -7,7 +7,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import QRCode from 'qrcode';
-import { readBarcodes } from 'zxing-wasm/full';
+import { readFileSync } from 'node:fs';
+import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
 import { packFile, packSnippet, unpackSnippet } from '../shared/container.ts';
 import {
   FILE_MAGIC,
@@ -19,6 +20,12 @@ import {
 } from '../shared/protocol.ts';
 import { buildManifest, packManifest } from '../shared/manifest.ts';
 import { qrCapacity, smallestQrVersion } from '../shared/qr-capacity.ts';
+
+prepareZXingModule({
+  overrides: {
+    wasmBinary: readFileSync(new URL(import.meta.resolve('zxing-wasm/reader/zxing_reader.wasm'))),
+  },
+});
 
 function qrAt(bytes: Uint8Array, version: number) {
   return QRCode.create([{ data: bytes, mode: 'byte' }], {

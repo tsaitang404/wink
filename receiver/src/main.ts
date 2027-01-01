@@ -1,33 +1,30 @@
-// wink 接收端主逻辑：摄像头 → zxing 解码 → 帧识别 → 喷泉解码 → 呈现
-import { readBarcodesFromImageData } from 'zxing-wasm/full';
+// 摄像头 → ZXing → 喷泉解码 → 校验与交付
+import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
 import { LTDecoder } from '../../shared/fountain.ts';
 import {
   classifyPayload,
+  fnv1a,
   parseFrame,
   streamIdentity,
   safeFileName,
+  type FrameHeader,
 } from '../../shared/protocol.ts';
 import { unpackFile, unpackSnippet, verifyFile } from '../../shared/container.ts';
 import { parseManifest } from '../../shared/manifest.ts';
 
-// 版本号
-const verEl = document.getElementById("version");
-if (verEl) verEl.textContent = `v${__APP_VERSION__}`;
-
 const $ = (id: string) => document.getElementById(id)!;
-
-let video: HTMLVideoElement = document.createElement('video');
+$('version').textContent = `v${__APP_VERSION__}`;
+const video = $('cam') as HTMLVideoElement;
+const startButton = $('start-btn') as HTMLButtonElement;
+const canvas = document.createElement('canvas');
+const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+const wasmBinary = Uint8Array.from(atob(__ZXING_READER_BASE64__), (c) => c.charCodeAt(0));
 let stream: MediaStream | null = null;
 let decoding = false;
-let manifest: ReturnType<typeof parseManifest> | null = null;
-let decodeWidth = 0; // 按 QR 版本自适应的解码分辨率
+let manifest: ReturnType<typeof parseManifest> = null;
 let decoder: LTDecoder | null = null;
 let currentIdentity = '';
-let framesNeeded = 0;
-let framesGot = 0;
 let startTime = 0;
-let miniMode = false;
-const receivedFiles: Array<{ name: string; type: string; bytes: Uint8Array; time: number }> = [];
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -40,147 +37,128 @@ function setStatus(msg: string) {
 }
 
 async function startCamera() {
+  if (decoding || startButton.disabled) return;
+  startButton.disabled = true;
   try {
-    if (!stream) {
+    setStatus('正在启动解码器…');
+    await prepareZXingModule({ overrides: { wasmBinary }, fireImmediately: true });
+    if (!stream || !stream.active) {
       stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'environment', width: { ideal: 1280 } },
         audio: false,
       });
-      video = $('cam') as HTMLVideoElement;
-      video.srcObject = stream;
     }
-    // 状态机：从隐藏/完成态恢复 → 原样显示（必须在 play() 前，display:none 的 video 不能 play）
-    leaveHiddenMode();
-    // 强制重新激活画面（隐藏后 play 可能暂停）
+    $('video-wrap').classList.remove('hidden');
     video.srcObject = stream;
     await video.play();
-    // 彻底重置接收状态（新会话）
-    decoding = false;
     decoder = null;
     manifest = null;
     currentIdentity = '';
-    framesNeeded = 0;
-    framesGot = 0;
     $('manifest-card').style.display = 'none';
     $('progress-wrap').style.display = 'none';
+    $('fps-hint').style.display = 'none';
     $('result').style.display = 'none';
-    $('start-btn').style.display = 'none';
+    startButton.style.display = 'none';
     setStatus('等待 wink… 对准发送端的二维码');
     decoding = true;
-    decodeWidth = 0; // 重置，等 manifest 设置
     requestAnimationFrame(decodeLoop);
-  } catch (e) {
-    setStatus(`❌ 摄像头失败: ${(e as Error).message}`);
+  } catch (error) {
+    finish(`❌ 启动失败，${(error as Error).message}`, false);
   }
 }
 
-function enterHiddenMode() {
-  miniMode = true;
+function finish(message: string, ok: boolean) {
+  decoding = false;
   $('video-wrap').classList.add('hidden');
-  $('start-btn').style.display = 'inline-block';
-  $('start-btn').textContent = '▶ 继续接收';
-  setStatus('✅ 接收完成 —— 点击继续接收');
+  startButton.textContent = ok ? '▶ 继续接收' : '▶ 重新接收';
+  startButton.style.display = 'inline-block';
+  startButton.disabled = false;
+  setStatus(message);
 }
 
-function leaveHiddenMode() {
-  miniMode = false;
-  $('video-wrap').classList.remove('hidden');
-}
-
-/** zxing-wasm 解码（BarcodeDetector 在 Via 等轻量浏览器半成品，直接跳过） */
-async function decodeFrame(imageData: ImageData): Promise<{ bytes: Uint8Array }[]> {
-  const results = await readBarcodesFromImageData(imageData, {
-    formats: ['QRCode'],
-    tryHarder: true,
-  });
-  return results.filter(r => r.bytes.length > 0).map(r => ({ bytes: r.bytes }));
-}
-
+// 每次只允许一次解码在途。处理完结果再决定是否预约下一帧。
 async function decodeLoop() {
-  if (!decoding || video.readyState < 2) {
-    requestAnimationFrame(decodeLoop);
-    return;
-  }
+  if (!decoding) return;
   try {
-    const canvas = document.createElement('canvas');
-    canvas.width = decodeWidth > 0 ? decodeWidth : video.videoWidth;
-    canvas.height = decodeWidth > 0 ? Math.round(decodeWidth * video.videoHeight / video.videoWidth) : video.videoHeight;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
-    ctx.drawImage(video, 0, 0);
-    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const results = await decodeFrame(imageData);
-    for (const r of results) {
-      handleBytes(r.bytes);
+    if (video.readyState >= 2 && video.videoWidth && video.videoHeight) {
+      // 预览码的版本不决定相机中的二维码位置或占比，始终采集完整画面。
+      if (canvas.width !== video.videoWidth) canvas.width = video.videoWidth;
+      if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight;
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const results = await readBarcodes(ctx.getImageData(0, 0, canvas.width, canvas.height), {
+        formats: ['QRCode'],
+        tryHarder: true,
+      });
+      for (const result of results) {
+        await handleBytes(result.bytes);
+        if (!decoding) return;
+      }
     }
-  } catch {
-    // 解码失败/无码，忽略
+  } catch (error) {
+    finish(`❌ 接收失败，${(error as Error).message}`, false);
+    return;
   }
   requestAnimationFrame(decodeLoop);
 }
 
-function handleBytes(bytes: Uint8Array) {
-  // 完成/停止后可能还有在途解码结果：丢弃，避免重复交付（静态单码尤其明显）
-  if (!decoding) return;
-  switch (classifyPayload(bytes)) {
-    // 1. 元信息帧
-    case 'manifest': {
-      const m = parseManifest(bytes);
-      if (!m) return;
-      manifest = m;
-      // 自适应解码分辨率：v15/v20→200px, v27→256px, v40→0(原始)
-      decodeWidth = m.qrVersion <= 20 ? 200 : m.qrVersion <= 27 ? 256 : 0;
-      currentIdentity = '';
-      showManifest(m);
-      // 预建解码器（帧流开始后直接喂）
-      if (m.payloadType === 0) {
-        decoder = new LTDecoder(m.k, m.blockLen, m.sessionId, m.transmittedSize);
-        framesNeeded = Math.ceil(m.k * 1.15);
-        framesGot = 0;
-      }
-      setStatus('已收到传输预览，等待帧流…');
-      return;
-    }
-    // 2. 帧流帧
-    case 'frame': {
-      const parsed = parseFrame(bytes);
-      if (!parsed) return;
-      const { header, block } = parsed;
-      const identity = streamIdentity(header);
-      if (identity !== currentIdentity) {
-        // 新流：重置解码器
-        currentIdentity = identity;
-        decoder = new LTDecoder(header.k, header.blockLen, header.sessionId, header.totalLen);
-        framesNeeded = Math.ceil(header.k * 1.15);
-        framesGot = 0;
-        startTime = performance.now();
-        showStreamHeader(header);
-      }
-      if (!decoder) return;
-      decoder.addFrame(header.seq, block);
-      framesGot = decoder.framesNew;
-      updateProgress(decoder, framesGot);
-      if (decoder.isComplete) {
-        const container = decoder.assemble();
-        if (!container) return;
-        // 区分 WNKT（文本）和 WNK1（文件）
-        if (classifyPayload(container) === 'text') {
-          onTextComplete(container);
-        } else {
-          onComplete(container);
-        }
-      }
-      return;
-    }
-    // 3. 单码容器（短文本直发 / 异常直达：无 manifest 场景）
-    case 'text':
-      onTextComplete(bytes);
-      return;
-    case 'file':
-      onComplete(bytes);
-      return;
-    default:
-      return;
+async function handleBytes(bytes: Uint8Array) {
+  const kind = classifyPayload(bytes);
+  if (kind === 'manifest') {
+    const m = parseManifest(bytes);
+    if (!m) return;
+    manifest = m;
+    showManifest(m);
+    setStatus('已收到传输预览，等待帧流…');
+    return;
   }
+  if (kind === 'frame') {
+    const parsed = parseFrame(bytes);
+    if (!parsed) return;
+    const { header, block } = parsed;
+    const identity = streamIdentity(header);
+    if (!decoder || identity !== currentIdentity) {
+      if (
+        manifest &&
+        (manifest.sessionId !== header.sessionId ||
+          manifest.k !== header.k ||
+          manifest.blockLen !== header.blockLen ||
+          (manifest.payloadFnv && manifest.payloadFnv !== header.payloadFnv))
+      ) {
+        manifest = null;
+        $('manifest-card').style.display = 'none';
+      }
+      currentIdentity = identity;
+      decoder = new LTDecoder(header.k, header.blockLen, header.sessionId, header.totalLen);
+      startTime = performance.now();
+      showStreamHeader(header);
+    }
+    decoder.addFrame(header.seq, block);
+    updateProgress(decoder, header.seq);
+    const container = decoder.assemble();
+    if (!container) return;
+    // 文件自身的 SHA-256 无法发现「旧文件 + 新帧头」的组合。
+    if (fnv1a(container) !== header.payloadFnv) throw new Error('容器校验失败，请重新接收。');
+    await deliver(container);
+  } else if (kind === 'file' || kind === 'text') {
+    await deliver(bytes);
+  }
+}
+
+async function deliver(container: Uint8Array) {
+  if (classifyPayload(container) === 'text') {
+    let text: string;
+    try {
+      text = unpackSnippet(container);
+    } catch {
+      throw new Error('文本片段不完整，请重新扫码。');
+    }
+    showResult('文本片段', 'text/plain', new TextEncoder().encode(text), false);
+  } else {
+    const file = await unpackFile(container);
+    if (!(await verifyFile(file))) throw new Error('SHA-256 校验失败，文件损坏！');
+    showResult(file.name, file.type, file.bytes, true);
+  }
+  finish('✅ 接收完成，可以保存或继续接收', true);
 }
 
 function showManifest(m: NonNullable<ReturnType<typeof parseManifest>>) {
@@ -207,16 +185,10 @@ function fmtRate(bps: number): string {
   return `${Math.round(bps)} B/s`;
 }
 
-// 剩余时间（别名 fmtDuration，秒输入）
-function fmtDur(s: number): string {
-  return fmtDuration(s);
-}
-
-function showStreamHeader(h: ReturnType<typeof parseFrame> extends null ? never : Parameters<typeof streamIdentity>[0]) {
+function showStreamHeader(h: FrameHeader) {
   $('progress-wrap').style.display = 'block';
-  $('progress-stats').textContent = `接收中… 帧 ${framesGot}/${framesNeeded}`;
-  // 帧时间线：按 seq 顺序，已收绿
-  renderFrameTimeline();
+  $('frame-label').textContent = '';
+  setStatus('正在接收…');
   // 块网格：真实 K 块，三色状态，点击气泡
   const grid = $('block-grid');
   grid.innerHTML = '';
@@ -234,9 +206,9 @@ function showStreamHeader(h: ReturnType<typeof parseFrame> extends null ? never 
     grid.appendChild(d);
   }
   // 点击其他区域隐藏气泡
-  grid.addEventListener('mouseleave', () => {
+  grid.onmouseleave = () => {
     tip.style.display = 'none';
-  });
+  };
 }
 
 function stateLabel(cls: string): string {
@@ -245,121 +217,39 @@ function stateLabel(cls: string): string {
   return ' · 未收到';
 }
 
-function renderFrameTimeline() {
-  if (!decoder) return;
-  const seqs = decoder.receivedSeqs();
+// 时间线只表示近期帧的丢失情况。喷泉帧流没有固定的末帧。
+function renderFrameTimeline(dec: LTDecoder, seq: number) {
   const timeline = $('frame-timeline');
-  timeline.innerHTML = '';
-  const total = Math.max(1, framesNeeded);
-  // 没收到帧：空位图
-  if (seqs.size === 0) {
-    const pctSpan = document.createElement('span');
-    pctSpan.className = 'ft-pct';
-    pctSpan.textContent = '0%';
-    timeline.appendChild(pctSpan);
-    return;
+  const count = 60;
+  const first = Math.max(0, seq - count + 1);
+  const seen = dec.receivedSeqs();
+  const cells = document.createDocumentFragment();
+  for (let n = first; n <= seq; n++) {
+    const cell = document.createElement('div');
+    cell.className = seen.has(n) ? 'ft got' : 'ft';
+    cell.title = `帧 #${n}`;
+    cell.onclick = () => {
+      $('frame-label').textContent = cell.title;
+    };
+    cells.appendChild(cell);
   }
-  // 窗口起点 = 收到的第一个帧 seq（喷泉码不需要固定起点，
-  // 接收端中途对准时前面帧已丢失，固定 0..N 会让位图一直灰）
-  let first = Infinity;
-  for (const s of seqs) {
-    if (s < first) first = s;
-  }
-  const CELLS = 120;
-  // 总帧数少（≤120）不压缩：每帧一格，收到=绿 没收到=灰
-  if (total <= CELLS) {
-    for (let i = 0; i < total; i++) {
-      const s = first + i;
-      const div = document.createElement('div');
-      div.className = 'ft' + (seqs.has(s) ? ' got' : '');
-      const pct = Math.floor((i / total) * 100);
-      div.title = `帧 ${s} · ${pct}%`;
-      div.addEventListener('click', (e) => {
-        const tip = $('blk-tip') as HTMLElement;
-        tip.textContent = `帧 ${s} · ${pct}%`;
-        tip.style.display = 'block';
-        tip.style.left = `${e.clientX + 8}px`;
-        tip.style.top = `${e.clientY - 30}px`;
-      });
-      timeline.appendChild(div);
-    }
-  } else {
-    // 总帧多才聚合：每格覆盖 total/CELLS 帧
-    const bucket = total / CELLS;
-    for (let c = 0; c < CELLS; c++) {
-      const from = Math.floor(c * bucket);
-      const to = Math.min(total, Math.floor((c + 1) * bucket));
-      const count = to - from;
-      let gotCount = 0;
-      for (let i = from; i < to; i++) {
-        if (seqs.has(first + i)) gotCount++;
-      }
-      // 三态：全收=绿 部分=橙 无=灰
-      const cls = gotCount === 0 ? 'ft' : gotCount >= count ? 'ft got' : 'ft partial';
-      const div = document.createElement('div');
-      div.className = cls;
-      const pctLow = Math.floor((from / total) * 100);
-      const pctHigh = Math.ceil((to / total) * 100);
-      const absFrom = first + from;
-      const absTo = first + to;
-      div.title = `帧 ${absFrom}-${absTo} · ${pctLow}-${pctHigh}% · 收到 ${gotCount}/${count}`;
-      div.addEventListener('click', (e) => {
-        const tip = $('blk-tip') as HTMLElement;
-        tip.textContent = `帧 ${absFrom}-${absTo} · ${pctLow}-${pctHigh}% · 收到 ${gotCount}/${count}`;
-        tip.style.display = 'block';
-        tip.style.left = `${e.clientX + 8}px`;
-        tip.style.top = `${e.clientY - 30}px`;
-      });
-      timeline.appendChild(div);
-    }
-  }
-  // 右侧总百分比标签：窗口 first..first+total 内的有效帧
-  let inRange = 0;
-  for (let i = 0; i < total; i++) {
-    if (seqs.has(first + i)) inRange++;
-  }
-  const pctTotal = Math.min(100, Math.floor((inRange / total) * 100));
-  const pctSpan = document.createElement('span');
-  pctSpan.className = 'ft-pct';
-  pctSpan.textContent = `${pctTotal}%`;
-  timeline.appendChild(pctSpan);
+  timeline.replaceChildren(cells);
 }
 
-function updateProgress(dec: LTDecoder, got: number) {
-  // 主进度 = 块进度（真实、确定）：已解块/总块数
-  const pct = Math.min(100, (dec.solvedCount / Math.max(1, dec.k)) * 100);
-  $('progress-fill').style.width = `${pct}%`;
-  const elapsed = ((performance.now() - startTime) / 1000).toFixed(0);
-  // 有效帧 = 新帧（去重后）；无效帧 = 重复帧（总收 = 有效+无效，无需单列）
-  const valid = dec.framesNew;
-  const invalid = dec.framesDup;
-  // 平均速率：有效帧 × 块长 / 耗时（块 = 每帧有效 payload；manifest 有 blockLen 才显示）
-  let rateTxt = '';
-  const blockLen = manifest?.blockLen ?? 0;
-  const elSec = (performance.now() - startTime) / 1000;
-  if (blockLen > 0 && elSec > 1 && valid > 0) {
-    const bytesPerSec = (valid * blockLen) / elSec;
-    const totalBytes = manifest?.transmittedSize ?? 0;
-    const doneBytes = valid * blockLen;
-    let remain = '';
-    if (totalBytes > doneBytes && bytesPerSec > 0) {
-      const remSec = (totalBytes - doneBytes) / bytesPerSec;
-      remain = ` · 剩余 ${fmtDur(remSec)}`;
-    }
-    rateTxt = ` · ${fmtRate(bytesPerSec)}${remain}`;
-  }
+function updateProgress(dec: LTDecoder, seq: number) {
+  const elapsed = (performance.now() - startTime) / 1000;
+  const rate = elapsed > 1 ? ` · ${fmtRate((dec.framesNew * dec.blockLen) / elapsed)}` : '';
   $('progress-stats').textContent =
-    `块 ${dec.solvedCount}/${dec.k} (${pct.toFixed(0)}%) · 帧 ${valid}/期望~${framesNeeded} · 无效 ${invalid} · ${elapsed}s${rateTxt}`;
-  // 码率检测：总平均速度
+    `已解块 ${dec.solvedCount}/${dec.k} · 有效帧 ${dec.framesNew} · 重复 ${dec.framesDup} · ${elapsed.toFixed(0)}s${rate}`;
   updateFpsHint(dec);
-  // 帧时间线（丢帧诊断，非进度）
-  renderFrameTimeline();
+  renderFrameTimeline(dec, seq);
   // 块网格：真实 K 块逐块三色（灰=未收 橙=收到未解出 绿=已解出）
   const grid = $('block-grid');
   const cells = grid.children;
   for (let i = 0; i < cells.length; i++) {
     const st = dec.blockState(i);
-    cells[i]!.className = st === 2 ? 'blk solved' : st === 1 ? 'blk pending' : 'blk';
+    const cls = st === 2 ? 'blk solved' : st === 1 ? 'blk pending' : 'blk';
+    if (cells[i]!.className !== cls) cells[i]!.className = cls;
   }
 }
 
@@ -367,7 +257,7 @@ function updateProgress(dec: LTDecoder, got: number) {
 function updateFpsHint(dec: LTDecoder) {
   const hint = $('fps-hint');
   const elapsed = (performance.now() - startTime) / 1000;
-  if (dec.framesNew < 5 || elapsed < 1) {
+  if (!manifest?.fps || dec.framesNew < 5 || elapsed < 1) {
     hint.style.display = 'none';
     return;
   }
@@ -383,38 +273,8 @@ function updateFpsHint(dec: LTDecoder) {
   }
 }
 
-async function onComplete(container: Uint8Array) {
-  decoding = false;
-  try {
-    const file = await unpackFile(container);
-    const ok = await verifyFile(file);
-    if (!ok) {
-      setStatus('❌ SHA-256 校验失败，文件损坏！');
-      return;
-    }
-    // 完成标准 = 块全部解出（进度条基于块，此时必为 100%）
-    $('progress-fill').style.width = '100%';
-    const valid = decoder?.framesNew ?? 0;
-    $('progress-stats').textContent =
-      `✅ 完成 · 块 ${decoder?.solvedCount ?? 0}/${decoder?.k ?? 0} (100%) · 帧 ${valid}/期望~${framesNeeded} · 无效 ${decoder?.framesDup ?? 0}`;
-    // 块网格已全绿（真实解出状态）；帧位图如实保留（诊断用）
-    showResult(file.name, file.type, file.bytes);
-  } catch (e) {
-    setStatus(`❌ 解析失败: ${(e as Error).message}`);
-  }
-}
-
-function onTextComplete(container: Uint8Array) {
-  decoding = false;
-  try {
-    const text = unpackSnippet(container);
-    showResult('文本片段', 'text/plain', new TextEncoder().encode(text));
-  } catch (e) {
-    setStatus(`❌ 文本解析失败: ${(e as Error).message}`);
-  }
-}
-
-function showResult(name: string, type: string, bytes: Uint8Array) {
+function showResult(name: string, type: string, bytes: Uint8Array, verified: boolean) {
+  $('verified').hidden = !verified;
   $('result').style.display = 'block';
   $('file-meta').textContent = `${safeFileName(name)} · ${fmtSize(bytes.length)} · ${type}`;
   const textPreview = $('text-preview') as HTMLElement;
@@ -474,14 +334,7 @@ function showResult(name: string, type: string, bytes: Uint8Array) {
     shareBtn.style.display = 'none';
   }
 
-  // 加入文件历史列表
-  receivedFiles.push({ name, type, bytes, time: Date.now() });
   addFileToList({ name, type, bytes, time: Date.now() });
-
-  // 接收完成 → 镜头缩小成迷你窗，按钮可点击恢复
-  $('result').style.display = 'block';
-  enterHiddenMode();
-  setStatus('✅ 接收完成 —— 点击下方文件保存，或点镜头继续接收');
 }
 
 function addFileToList(f: { name: string; type: string; bytes: Uint8Array; time: number }) {
@@ -491,7 +344,15 @@ function addFileToList(f: { name: string; type: string; bytes: Uint8Array; time:
   item.className = 'file-item';
   const safe = safeFileName(f.name);
   const mime = f.type.split(';')[0]!.toLowerCase();
-  const icon = mime.startsWith('image/') ? '🖼' : mime.startsWith('video/') ? '🎬' : mime.startsWith('text/') ? '📄' : mime.startsWith('audio/') ? '🎵' : '📦';
+  const icon = mime.startsWith('image/')
+    ? '🖼'
+    : mime.startsWith('video/')
+      ? '🎬'
+      : mime.startsWith('text/')
+        ? '📄'
+        : mime.startsWith('audio/')
+          ? '🎵'
+          : '📦';
   const time = new Date(f.time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   item.innerHTML = `
     <span class="fname">${icon} ${safe}</span>
@@ -508,15 +369,4 @@ function addFileToList(f: { name: string; type: string; bytes: Uint8Array; time:
   list.prepend(item);
 }
 
-$('start-btn').addEventListener('click', () => {
-  // 未启动时点击 → 启动；完成后（迷你态）点击 → 恢复全屏继续
-  startCamera();
-});
-
-// 镜头点击：隐藏态点击 → 恢复继续接收
-const camVideo = $('cam');
-camVideo.addEventListener('click', () => {
-  if (miniMode) {
-    startCamera();
-  }
-});
+startButton.addEventListener('click', startCamera);

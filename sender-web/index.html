@@ -39,13 +39,9 @@
       #status { padding: 8px; text-align: center; font-size: 14px; color: #7c5cff; min-height: 32px; }
       #filename { font-size: 13px; color: #ccc; text-align: center; margin: 8px 0; word-break: break-all; }
       .hint { font-size: 12px; color: #666; text-align: center; padding: 6px; }
-      .progress-bar { width: 100%; height: 8px; background: #222; border-radius: 4px; overflow: hidden; margin: 4px 0; }
-      .progress-fill { height: 100%; background: linear-gradient(90deg, #7c5cff, #2ecc71); border-radius: 4px; transition: width 0.2s; }
-      .seq-tip {
-        position: fixed; z-index: 60; background: #2a2a2a; border: 1px solid #555;
-        border-radius: 6px; padding: 4px 10px; font-size: 12px; color: #eee;
-        pointer-events: none; display: none; white-space: nowrap;
-      }
+      #stream-controls { display: none; width: 100%; max-width: 420px; margin: 8px 0; }
+      #stream-controls input { flex: 1; min-width: 0; background: #1d1d1d; border: 1px solid #333; border-radius: 6px; padding: 8px; color: #ddd; }
+      #stream-controls button { margin-left: 8px; padding: 8px 12px; font-size: 14px; }
     </style>
   </head>
   <body>
@@ -78,8 +74,8 @@
         <span>二维码尺寸</span>
         <select id="qr-size">
           <option value="15">v15（小，适合远距离）</option>
-          <option value="20">v20</option>
-          <option value="27" selected>v27</option>
+          <option value="20" selected>v20</option>
+          <option value="27">v27</option>
           <option value="40">v40（大，高带宽）</option>
         </select>
       </div>
@@ -87,21 +83,21 @@
     </div>
 
     <div id="info">
-      <span id="info-text">选文件后显示元信息二维码，接收端扫码可预览</span>
+      <span id="info-text">选文件后显示接收端地址二维码</span>
     </div>
 
-    <div id="sender-progress-wrap" style="display:none;width:100%;max-width:420px;margin:8px 0">
-      <div class="param-row"><span>帧进度（点击/拖动跳转）</span><span id="seq-label">0 / ~0</span></div>
-      <input type="range" id="seq-slider" min="0" max="1000" value="0" style="width:100%" />
-      <div class="param-row"><span>块操作</span></div>
-      <div style="display:flex;gap:6px;align-items:center">
-        <input type="number" id="block-input" min="0" placeholder="块号" style="flex:1;background:#1d1d1d;border:1px solid #333;border-radius:6px;padding:6px 8px;color:#ddd;font-size:13px" />
-        <button id="block-start" class="btn ghost" style="padding:6px 10px">从此块开始</button>
+    <div id="stream-controls">
+      <div id="seq-label"></div>
+      <div class="param-row">
+        <input type="number" id="frame-input" min="0" max="4294967295" placeholder="帧号" aria-label="帧号" />
+        <button id="frame-start" class="btn ghost">跳到帧</button>
       </div>
-      <div class="hint">块号 0-(K-1)：从此块开始 = 跳到该块的帧并暂停（该帧含此块，接收端读取可推进）</div>
+      <div class="param-row">
+        <input type="number" id="block-input" min="0" placeholder="块号" aria-label="块号" />
+        <button id="block-start" class="btn ghost">跳到块</button>
+      </div>
+      <div class="hint">跳转后暂停。点击二维码或按空格继续。</div>
     </div>
-
-    <div id="seq-tip" class="seq-tip"></div>
 
     <div style="display:flex;gap:8px;margin:12px 0">
       <button id="start-btn" class="btn green" style="display:none">▶ 开始传输</button>

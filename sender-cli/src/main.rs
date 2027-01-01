@@ -1,223 +1,232 @@
-// wink —— wink 光学文件传输（终端发送端）
-//
-// 流程：wink <file> → 显示元信息 QR → 按空格开始 → 喷泉帧流
-// 播放中：空格暂停/继续，b<块号>跳块、<帧号>跳帧、N%跳百分比（均暂停），q 退出
-// 发送端零依赖：musl 静态编译单文件
-//
-// clippy 说明：协议字段是 u16/u32，文件大小 cast 截断受协议约束（受 65535 块 × 块长限制），
-// 此处 allow 而非全改。
-
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    clippy::too_many_lines,
-    clippy::items_after_statements,
-    clippy::module_name_repetitions,
-    clippy::ptr_as_ptr
-)]
+// wink 终端发送端：预览 → 空格启动 → 连续发送，直到手动停止。
+#![allow(clippy::cast_possible_truncation, clippy::ptr_as_ptr)]
 
 mod fountain;
 mod protocol;
 mod qr;
+mod terminal;
 
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
 use std::process::exit;
 
 use fountain::LTEncoder;
-use protocol::{fnv1a, pack_frame, FrameHeader};
+use protocol::{fnv1a, pack_frame, FrameHeader, HEADER_LEN, MAX_FILE_BYTES, MAX_SOURCE_BLOCKS};
+use qr::Render;
+use terminal::{Input, RawMode};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const QUIET_ZONE: usize = 2;
+const CONTROL_ROWS: usize = 2;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    // --version / -V：显示版本并正常退出
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("wink {VERSION}");
-        exit(0);
+        return;
     }
-    // --help / -h：显示帮助并正常退出
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
-        exit(0);
+        return;
     }
     if args.len() < 2 {
         print_usage();
         exit(1);
     }
-    // 用法：wink <file> [--fps 30] [--block N]  （无 send 子命令）
-    let path = &args[1];
-    let fps: u32 = parse_arg(&args, "--fps", 30);
-    // QR 版本：-v<N>（如 -v15 / -v20 / -v40），不传则自动
-    let qr_version: Option<u32> = args
-        .iter()
-        .find_map(|a| a.strip_prefix("-v").and_then(|s| s.parse().ok()))
-        .filter(|v| (1..=40).contains(v));
-    let block_len: Option<usize> = args
-        .iter()
-        .position(|a| a == "--block")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse().ok());
-
-    // 1. 读文件
-    let data = match std::fs::read(path) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("❌ 无法读取 {path}: {e}");
-            exit(1);
-        }
-    };
-    if data.is_empty() {
-        eprintln!("❌ 文件为空");
+    if let Err(message) = run(&args[1], &args[2..]) {
+        eprintln!("❌ {message}");
         exit(1);
     }
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("file")
-        .to_string();
-    eprintln!("📄 {name} · {} bytes", data.len());
+}
 
-    // 2. 打包容器（自动判断压缩：≥768B 且 xz 省 ≥64B 才压缩）
-    let name_bytes = name.as_bytes();
-    let (container, container_compressed) = pack_container(&data, name_bytes);
-    eprintln!(
-        "📦 容器 {} bytes{}",
-        container.len(),
-        if container_compressed {
-            format!("（xz 压缩，原 {} → {}）", data.len(), container.len())
-        } else {
-            String::new()
+struct Settings {
+    fps: u32,
+    version: u32,
+    block_len: u16,
+    render: Render,
+    cols: usize,
+}
+
+fn required_space(render: Render, version: u32) -> (usize, usize) {
+    let (width, height) = render.dimensions(17 + 4 * version as usize + 2 * QUIET_ZONE);
+    (width, height + CONTROL_ROWS)
+}
+
+fn fits(render: Render, version: u32, (cols, rows): (u16, u16)) -> bool {
+    let (width, height) = required_space(render, version);
+    width <= usize::from(cols) && height <= usize::from(rows)
+}
+
+fn settings(
+    args: &[String],
+    terminal: Option<(u16, u16)>,
+    detect: impl FnOnce() -> Render,
+) -> Result<Settings, String> {
+    let mut fps = 30;
+    let mut version = None;
+    let mut block = None;
+    let mut render = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            s if s == "--render" || s.starts_with("--render=") => {
+                let value = s
+                    .strip_prefix("--render=")
+                    .or_else(|| args.next().map(String::as_str));
+                render = match value {
+                    Some("auto") => None,
+                    Some("half") => Some(Render::Half),
+                    Some("octant") => Some(Render::Octant),
+                    _ => return Err("--render 需要 auto、half 或 octant".into()),
+                };
+            }
+            "--fps" => {
+                fps = args
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|n| (1..=60).contains(n))
+                    .ok_or("--fps 需要 1–60 之间的整数")?;
+            }
+            "--block" => {
+                let limit = qr_capacity_l(40) - HEADER_LEN;
+                block = Some(
+                    args.next()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|n| (1..=limit).contains(n))
+                        .ok_or_else(|| format!("--block 需要 1–{limit} 之间的整数"))?,
+                );
+            }
+            s if s.starts_with("-v") => {
+                version = Some(
+                    s[2..]
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|v| (2..=40).contains(v))
+                        .ok_or("帧流版本需要 -v2 至 -v40（v1 放不下帧头）")?,
+                );
+            }
+            _ => return Err(format!("未知参数 {arg}")),
         }
-    );
+    }
 
-    // 3. 随机 session
-    let session_id = (std::time::SystemTime::now()
+    let render = render.unwrap_or_else(detect);
+    let max_version = (2..=40)
+        .rev()
+        .find(|&v| terminal.is_none_or(|size| fits(render, v, size)))
+        .ok_or_else(|| {
+            let (w, h) = required_space(render, 2);
+            format!(
+                "{} 模式至少需要 {w} 列、{h} 行，请放大窗口或缩小字体",
+                render.name()
+            )
+        })?;
+    let version = match (version, block) {
+        (Some(v), _) if v > max_version => {
+            return Err(format!("终端最多容纳 v{max_version}，请增大窗口或降低版本"))
+        }
+        (Some(v), _) => v,
+        (None, Some(n)) => (2..=max_version)
+            .find(|&v| qr_capacity_l(v as usize) >= n + HEADER_LEN)
+            .ok_or("指定的块长超过终端可显示的二维码容量，请减小 --block")?,
+        (None, None) => render.default_version().min(max_version),
+    };
+    let capacity = qr_capacity_l(version as usize) - HEADER_LEN;
+    let block_len = block.unwrap_or(capacity);
+    if block_len > capacity {
+        return Err(format!("v{version} 的 --block 不能超过 {capacity} 字节"));
+    }
+    Ok(Settings {
+        fps,
+        version,
+        block_len: block_len as u16,
+        render,
+        cols: terminal.map_or(usize::MAX, |(cols, _)| usize::from(cols)),
+    })
+}
+
+fn frame_header(container: &[u8], block_len: u16, session_id: u16) -> Result<FrameHeader, String> {
+    let k = container.len().div_ceil(usize::from(block_len));
+    let k = u16::try_from(k).map_err(|_| {
+        format!("需要 {k} 块，超过 {MAX_SOURCE_BLOCKS} 块上限，请增大二维码版本或缩小文件")
+    })?;
+    Ok(FrameHeader {
+        session_id,
+        seq: 0,
+        k,
+        block_len,
+        total_len: container.len() as u32,
+        payload_fnv: fnv1a(container),
+    })
+}
+
+fn run(path: &str, args: &[String]) -> Result<(), String> {
+    let terminal = terminal_size();
+    let mut keyboard = Input::default();
+    let config = settings(args, terminal, || keyboard.detect_render())?;
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut data))
+        .map_err(|e| format!("无法读取 {path}，{e}"))?;
+    if data.is_empty() || data.len() as u64 > MAX_FILE_BYTES {
+        return Err("请选择非空且不超过 64 MiB 的文件".into());
+    }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("file");
+    let (container, compressed) = pack_container(&data, name.as_bytes());
+    let session_id = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .subsec_nanos()
-        % 0xffff) as u16;
-
-    // 4. 帧流 QR 版本：-v 指定，否则按终端宽度选最大可容纳版本
-    let frame_version = qr_version.unwrap_or_else(|| {
-        let cols = terminal_cols().unwrap_or(80);
-        // 可用模块宽 = 列数 × 2（半块字符），减安静区；换算版本 vN = (模块数-17)/4
-        let max_modules = ((cols as usize) * 2).saturating_sub(8).clamp(21, 177);
-        ((max_modules - 17) / 4).clamp(1, 40) as u32
-    });
-
-    // 5. 块长：不传则自动优化 —— 尽量填满所选 QR 版本容量（pad 最少，QR 变化明显）
-    //    关键：LT 的 degree 不影响帧大小（一帧始终 block_len 字节，XOR 任意个块长度不变），
-    //    所以 block_len 可以 = 容量，每帧装满，数据区几乎全变
-    //    （qr.rs 已强制 byte mode 单段，容量表精确，无需分段余量）
-    let block_len = block_len.unwrap_or_else(|| {
-        let capacity = qr_capacity_l(frame_version as usize);
-        // 满容量：capacity - 帧头(20)，下限 64
-        capacity.saturating_sub(20).max(64)
-    });
-
-    // 6. 元信息 QR：自动选合适版本（内容小就用小码，不跟随 -v）
-    let manifest = build_manifest_bytes(
-        name_bytes,
-        &container,
-        session_id,
-        fps,
-        block_len,
-        frame_version,
-        if container_compressed { 3 } else { 0 },
+        .subsec_nanos() as u16;
+    let header = frame_header(&container, config.block_len, session_id)?;
+    let metadata = build_manifest_bytes(
+        name.as_bytes(),
+        &header,
+        &config,
+        compressed,
         data.len() as u32,
     );
-    let (manifest_ansi, _manifest_version) = qr::render_ansi(&manifest, 2, None);
+    let (preview, preview_version) = qr::render_ansi(&metadata, QUIET_ZONE, None, config.render)?;
+    let enc = LTEncoder::new(&container, usize::from(config.block_len), session_id);
 
-    // 主循环：显示 manifest → 按空格开始帧流 → 按 q 停止回到 manifest
-    let enc = LTEncoder::new(&container, block_len, session_id);
-    let k = enc.k;
-    let total_est = (k as u64 * 115 / 100) as u32;
-    let payload_fnv = fnv1a(&container);
-    let total_len = container.len() as u32;
-    let mut total_sent: u64 = 0;
-    let start_all = std::time::Instant::now();
-
+    eprintln!(
+        "📄 {name} · {} B → 容器 {} B{}",
+        data.len(),
+        container.len(),
+        if compressed { " (xz)" } else { "" }
+    );
+    let mut total_sent = 0;
     loop {
-        // 显示元信息 QR（在主屏幕，不用备用屏）
-        eprintln!("📡 元信息 QR —— 接收端扫码预览，按空格开始（q 退出）");
-        print!("{manifest_ansi}");
-        // 配置面板：帧率 / 块长 / QR 版本（帧流用）/ 块数 / 总帧数（期望）
-        eprintln!("──────────────────────────────");
-        eprintln!("  帧率      {fps} fps");
-        eprintln!("  块长      {block_len} B");
-        eprintln!("  QR 版本   v{frame_version}（帧流）");
-        eprintln!("  块数      {k} 块");
-        eprintln!(
-            "  总帧数    约 {total_est} 帧（期望） · 文件 {} B{}",
-            data.len(),
-            if container_compressed {
-                format!("（xz {} → {}）", data.len(), container.len())
-            } else {
-                String::new()
-            }
+        if terminal.is_none_or(|size| fits(config.render, preview_version, size)) {
+            print_qr(&preview);
+        } else {
+            eprintln!("预览码超过窗口大小，可直接扫描帧流");
+        }
+        let summary = format!(
+            "{} v{}  {}B  K={}  {}fps",
+            config.render.name(),
+            config.version,
+            config.block_len,
+            header.k,
+            config.fps
         );
-        eprintln!("  文件名    {name}");
-        eprintln!("──────────────────────────────");
+        if summary.len() <= config.cols {
+            eprintln!("{summary}");
+        } else {
+            eprintln!("{} v{}", config.render.name(), config.version);
+        }
+        eprint!("空格开始 q退出");
         std::io::stdout().flush().ok();
-
-        // 等待空格开始（q 直接退出）
-        if !wait_space_or_q() {
-            clear_screen();
-            eprintln!(
-                "👋 已退出 · 共发送 {total_sent} 帧 · {}s",
-                start_all.elapsed().as_secs()
-            );
-            break;
+        if !keyboard.wait_space_or_q() {
+            eprintln!("\n已退出 · 共发送 {total_sent} 帧");
+            return Ok(());
         }
 
-        // 进入备用屏幕（不会滚动污染主屏）
         enter_alt_screen();
-        let termios = enter_raw_mode();
-        eprintln!("\n🚀 开始传输 @ {fps}fps —— 底部输入命令");
-        eprintln!("  空格=暂停/继续 · b<块号>=跳块并暂停 · f<帧号>=跳帧并暂停 · N%=跳百分比并暂停 · q=退出");
-        let start = std::time::Instant::now();
-        let mut seq: u32 = 0;
-        // 命令上下文（供 process_cmd / pause_loop 复用）
-        let ctx = CmdCtx {
-            enc: &enc,
-            session_id,
-            block_len,
-            total_len,
-            payload_fnv,
-            fps,
-            qr_version,
-            start,
+        let result = {
+            let _raw = RawMode::enter();
+            play(&enc, header, &config, &mut keyboard)
         };
-
-        loop {
-            render_frame(&ctx, seq);
-
-            // 读命令行（有输入才处理，无输入立即返回）
-            if let Some(raw_cmd) = read_command_line() {
-                let cmd = raw_cmd.trim();
-                // 独立空格（未 trim 前 == " "）→ 暂停
-                if raw_cmd == " " && cmd.is_empty() {
-                    if pause_loop(&ctx, &mut seq) {
-                        break;
-                    }
-                } else if process_cmd(&raw_cmd, &ctx, &mut seq) {
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_secs_f64(1.0 / f64::from(fps)));
-            seq = seq.wrapping_add(1);
-        }
-
-        // 退出备用屏 + 恢复 termios
-        restore_termios(termios);
         leave_alt_screen();
-        total_sent += u64::from(seq);
-        eprintln!(
-            "\n⏹ 已停止 · 本轮 {seq} 帧 · {}s",
-            start.elapsed().as_secs()
-        );
-        eprintln!("────────────────────────────");
+        eprintln!();
+        total_sent += result?;
     }
 }
 
@@ -225,32 +234,19 @@ fn print_usage() {
     eprintln!(
         "wink {VERSION} — 对镜头 wink 传输文件\n\
          \n\
-         用法:\n\
-         \x20 wink <file> [--fps 30] [--block N] [-v<N>]\n\
+         wink <file> [--render auto|octant|half] [--fps 30] [--block N] [-v<N>]\n\
+         --render auto  自动检测终端，支持时用八分砖，未知时回退半砖（默认）\n\
+         --render octant  强制八分砖（2×4），默认 v20\n\
+         --render half    强制半砖（1×2），默认 v10\n\
+         --fps 1-60   帧率（默认 30）\n\
+         --block N    块长字节（默认填满所选版本，最大 2933）\n\
+         -v<N>        固定帧流版本 2-40，未指定时按窗口缩小\n\
+         --version    显示版本号\n\
          \n\
-         选项:\n\
-         \x20 --fps 1-60   帧率（默认 30）\n\
-         \x20 --block N    块长字节（默认按二维码容量自动优化）\n\
-         \x20 -v<N>        二维码版本 1-40（如 -v15 / -v20 / -v40，默认自动选最大可容纳）\n\
-         \x20 --version    显示版本号\n\
-         \n\
-         播放中:\n\
-         \x20 空格      暂停/继续\n\
-         \x20 b<块号>    跳到含该块的帧并暂停（如 b3）\n\
-         \x20 f<帧号>    跳到指定帧并暂停（如 f42）\n\
-         \x20 <百分比>%  从该百分比位置开始并暂停\n\
-         \x20 q          退出\n\
-         \n\
-         仓库: https://github.com/tsaitang404/wink"
+         空格暂停/继续，输入 b<块号>、f<帧号> 或 N%（按估算帧数定位）并回车跳转暂停\n\
+         q 回车返回预览，再按 q 退出\n\
+         https://github.com/tsaitang404/wink"
     );
-}
-
-fn parse_arg(args: &[String], key: &str, default: u32) -> u32 {
-    args.iter()
-        .position(|a| a == key)
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
 }
 
 /// 文件容器：magic WNK1 + compression + nameLen + dataLen + sha256 + data
@@ -292,57 +288,136 @@ fn pack_container(data: &[u8], name: &[u8]) -> (Vec<u8>, bool) {
     (out, use_xz)
 }
 
-/// 元信息帧（manifest）：与 TS packManifest 布局一致
-#[allow(clippy::too_many_arguments)]
 fn build_manifest_bytes(
     name: &[u8],
-    container: &[u8],
-    session_id: u16,
-    fps: u32,
-    block_len: usize,
-    qr_version: u32,
-    compression: u8,
+    header: &FrameHeader,
+    config: &Settings,
+    compressed: bool,
     original_size: u32,
 ) -> Vec<u8> {
-    let k = container.len().div_ceil(block_len).max(1);
-    let est = (k as u64 * 115 / 100).div_ceil(u64::from(fps)) as u32;
+    let estimated_seconds = (u32::from(header.k) * 115).div_ceil(100 * config.fps);
     let mut out = Vec::with_capacity(36 + name.len());
-    out.extend_from_slice(&[0x57, 0x4e, 0x4b, 0x4d]); // WNKM
-    out.push(1); // version
-    out.push(0); // payloadType file
-    out.push(compression); // compression（与容器一致，0=none 3=xz）
-    out.push(0); // codec 黑白
+    out.extend_from_slice(&protocol::MANIFEST_MAGIC);
+    out.extend_from_slice(&[1, 0, if compressed { 3 } else { 0 }, 0]);
     out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    out.extend_from_slice(&original_size.to_le_bytes()); // originalSize（原始文件大小）
-    out.extend_from_slice(&(container.len() as u32).to_le_bytes()); // transmittedSize（传输大小）
-    out.extend_from_slice(&(k as u16).to_le_bytes());
-    out.extend_from_slice(&(block_len as u16).to_le_bytes());
-    out.extend_from_slice(&session_id.to_le_bytes());
-    // qrVersion：帧流实际使用的 QR 版本（-v 指定或终端自适应）
-    out.extend_from_slice(&(qr_version as u16).to_le_bytes());
-    out.extend_from_slice(&(fps as u16).to_le_bytes());
-    out.extend_from_slice(&est.to_le_bytes());
-    out.extend_from_slice(&fnv1a(container).to_le_bytes()); // payloadFnv
+    out.extend_from_slice(&original_size.to_le_bytes());
+    out.extend_from_slice(&header.total_len.to_le_bytes());
+    out.extend_from_slice(&header.k.to_le_bytes());
+    out.extend_from_slice(&header.block_len.to_le_bytes());
+    out.extend_from_slice(&header.session_id.to_le_bytes());
+    out.extend_from_slice(&(config.version as u16).to_le_bytes());
+    out.extend_from_slice(&(config.fps as u16).to_le_bytes());
+    out.extend_from_slice(&estimated_seconds.to_le_bytes());
+    out.extend_from_slice(&header.payload_fnv.to_le_bytes());
     out.extend_from_slice(name);
     out
 }
 
-fn clear_screen() {
-    print!("\x1b[2J\x1b[H");
+#[derive(Default)]
+struct Playback {
+    seq: u32,
+    paused: bool,
 }
 
-fn print_status(seq: u32, k: usize, fps: u32, elapsed: std::time::Duration) {
-    let need = (k as f64 * 1.15) as u32;
-    let secs = elapsed.as_secs();
-    // 进度条（与 web 一致）：seq 到总帧数后循环，进度按当前周期
-    let cycle = seq % need.max(1);
-    let pct = (f64::from(cycle) / f64::from(need.max(1))) * 100.0;
-    const W: usize = 20;
-    let filled = ((pct / 100.0) * W as f64).round() as usize;
-    let bar: String = (0..W).map(|i| if i < filled { '█' } else { '░' }).collect();
-    eprintln!(
-        "\x1b[Kwink · 帧 {cycle}/{need} · {bar} {pct:3.0}% · K={k} · 需求≈{need} · {fps}fps · {secs}s · 按 q 停止"
-    );
+impl Playback {
+    // 所有命令都在同一个播放循环处理。跳转只替换目标帧，不嵌套暂停循环。
+    fn command(&mut self, input: &str, enc: &LTEncoder) -> Result<(), &'static str> {
+        let cmd = input.trim();
+        if input == " " || cmd == "p" || cmd.is_empty() {
+            self.paused = !self.paused;
+            return Ok(());
+        }
+        let target = if let Some(s) = cmd.strip_prefix('f') {
+            s.parse().map_err(|_| "帧号无效")?
+        } else if let Some(s) = cmd.strip_prefix('b') {
+            let b: usize = s.parse().map_err(|_| "块号无效")?;
+            enc.find_deg1_seq(b, self.seq, 8192)
+                .or_else(|| enc.find_any_seq(b, self.seq, 65536))
+                .ok_or("找不到此块")?
+        } else if let Some(s) = cmd.strip_suffix('%') {
+            // 兼容原跳转命令。仅用估算帧数计算偏移，不表示接收进度。
+            let pct = s
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n <= 100)
+                .ok_or("百分比无效")?;
+            (enc.k as u32 * 115 / 100) * pct / 100
+        } else {
+            return Err("请输入 b块号/f帧号/q");
+        };
+        self.seq = target;
+        self.paused = true;
+        Ok(())
+    }
+}
+
+// 交互终端固定黑色图案和白色静区的对比度。管道保留纯字符矩阵供脚本读取。
+fn print_qr(qr: &str) {
+    if std::io::stdout().is_terminal() {
+        // 在最后一次换行前复位颜色，否则行缓冲会让 stderr 的预览说明沿用白底。
+        let rows = qr.trim_end_matches('\n');
+        println!("\x1b[38;2;0;0;0;48;2;255;255;255m{rows}\x1b[0m");
+    } else {
+        print!("{qr}");
+    }
+}
+
+fn play(
+    enc: &LTEncoder,
+    mut header: FrameHeader,
+    config: &Settings,
+    keyboard: &mut Input,
+) -> Result<u64, String> {
+    let interval = std::time::Duration::from_secs_f64(1.0 / f64::from(config.fps));
+    let mut state = Playback::default();
+    let mut input = String::new();
+    let mut sent = 0;
+    let mut notice = "";
+    let mut last_seq = None;
+    loop {
+        let tick = std::time::Instant::now();
+        if last_seq == Some(state.seq) {
+            // 暂停时只需回到状态行更新输入回显。
+            print!("\x1b[1A\r");
+        } else {
+            header.seq = state.seq;
+            let frame = pack_frame(&header, &enc.encode(state.seq));
+            let (ansi, _) =
+                qr::render_ansi(&frame, QUIET_ZONE, Some(config.version), config.render)?;
+            print!("\x1b[H");
+            print_qr(&ansi);
+            last_seq = Some(state.seq);
+            sent += 1;
+        }
+        let mode = if state.paused { "暂停" } else { "发送" };
+        let status = format!("{mode}#{} K={} {}fps", state.seq, enc.k, config.fps);
+        if status.chars().count() + 2 <= config.cols {
+            println!("\x1b[K{status}");
+        } else {
+            println!("\x1b[K{mode}#{}", state.seq);
+        }
+        let prompt = if config.cols < 18 { "> " } else { "wink> " };
+        let hint = if input.is_empty() && notice.chars().count() * 2 + prompt.len() <= config.cols {
+            notice
+        } else {
+            ""
+        };
+        print!("\x1b[K{hint}{prompt}{input}\r");
+        std::io::stdout().flush().ok();
+
+        if let Some(cmd) = keyboard.command(&mut input) {
+            if cmd.trim() == "q" {
+                return Ok(sent);
+            }
+            notice = state.command(&cmd, enc).err().unwrap_or("");
+        }
+        if state.paused {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        } else {
+            std::thread::sleep(interval.saturating_sub(tick.elapsed()));
+            state.seq = state.seq.wrapping_add(1);
+        }
+    }
 }
 
 // ── 终端控制：备用屏幕 + raw mode ─────────────────────────────
@@ -359,228 +434,9 @@ fn leave_alt_screen() {
     std::io::stdout().flush().ok();
 }
 
-/// 进入 raw mode：关闭 canonical（行缓冲）和 echo，让单键立即可读
-/// 返回原始 termios 用于恢复
+/// 终端列数、行数（TIOCGWINSZ），失败返回 None
 #[allow(unsafe_code)]
-fn enter_raw_mode() -> libc::termios {
-    use std::os::fd::AsRawFd;
-    let fd = std::io::stdin().as_raw_fd();
-    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::tcgetattr(fd, &raw mut termios);
-        let raw = termios;
-        let mut new = raw;
-        new.c_lflag &= !(libc::ICANON | libc::ECHO);
-        new.c_cc[libc::VMIN] = 0;
-        new.c_cc[libc::VTIME] = 0;
-        libc::tcsetattr(fd, libc::TCSANOW, &raw const new);
-    }
-    termios
-}
-
-/// 恢复 termios
-#[allow(unsafe_code)]
-fn restore_termios(termios: libc::termios) {
-    use std::os::fd::AsRawFd;
-    let fd = std::io::stdin().as_raw_fd();
-    unsafe {
-        libc::tcsetattr(fd, libc::TCSANOW, &raw const termios);
-    }
-}
-
-thread_local! {
-    /// 跨调用累积的输入缓冲（慢速输入拼接）
-    static INPUT_BUF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-}
-
-/// 当前输入缓冲内容（回显用：渲染状态行时显示 `wink> <缓冲>`）
-fn input_preview() -> String {
-    INPUT_BUF.with(|cell| cell.borrow().clone())
-}
-
-/// 非阻塞读整行命令（raw mode 下逐字符读入，Enter 提交）
-/// 返回 None = 无完整行；Some(line) = 收到完整命令行
-/// 底部固定一行输入行：`wink> `
-/// 跨调用累积缓冲：慢速输入（字符间停顿）不会被拆碎消费
-#[allow(unsafe_code)]
-fn read_command_line() -> Option<String> {
-    use std::os::fd::AsRawFd;
-    let fd = std::io::stdin().as_raw_fd();
-    let mut fds = [libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    }];
-    let r = unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) };
-    if r <= 0 {
-        return None;
-    }
-    // 读入可用数据，追加到跨调用累积缓冲（慢速输入不被拆碎）
-    let mut buf = [0u8; 64];
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    if n <= 0 {
-        return None;
-    }
-    INPUT_BUF.with(|cell| {
-        let mut line = cell.borrow_mut();
-        for &b in &buf[..n as usize] {
-            // 空格 = 暂停（无视已累积的输入内容，立即返回并清空缓冲）
-            if b == b' ' {
-                line.clear();
-                return Some(" ".to_string());
-            }
-            if b == b'\n' || b == b'\r' {
-                // 完整行：取出并清空缓冲
-                let out = std::mem::take(&mut *line);
-                return Some(out);
-            }
-            if b == 0x7f || b == 8 {
-                // 退格
-                line.pop();
-            } else {
-                line.push(b as char);
-            }
-        }
-        None // 未凑成完整行：留在缓冲，下次继续累积
-    })
-}
-
-/// 命令上下文：帧渲染所需参数集合
-struct CmdCtx<'a> {
-    enc: &'a LTEncoder,
-    session_id: u16,
-    block_len: usize,
-    total_len: u32,
-    payload_fnv: u32,
-    fps: u32,
-    qr_version: Option<u32>,
-    start: std::time::Instant,
-}
-
-/// 渲染指定帧到备用屏（光标归位覆盖，不滚动）+ 底部输入回显行
-fn render_frame(ctx: &CmdCtx, seq: u32) {
-    let block = ctx.enc.encode(seq);
-    let header = FrameHeader {
-        session_id: ctx.session_id,
-        seq,
-        k: ctx.enc.k as u16,
-        block_len: ctx.block_len as u16,
-        total_len: ctx.total_len,
-        payload_fnv: ctx.payload_fnv,
-    };
-    let frame = pack_frame(&header, &block);
-    let (ansi, _v) = qr::render_ansi(&frame, 2, ctx.qr_version);
-    print!("\x1b[H{ansi}");
-    print_status(seq, ctx.enc.k, ctx.fps, ctx.start.elapsed());
-    // 输入回显：状态行下一行显示 `wink> <当前输入>`（打字可见）
-    print!("\x1b[K  wink> {}\r", input_preview());
-    std::io::stdout().flush().ok();
-}
-
-/// 跳转命令（b/f/%）：设 seq、渲染目标帧、进入暂停
-/// 返回 true = 应退出
-fn jump_and_pause(ctx: &CmdCtx, seq: &mut u32, target: u32, msg: &str) -> bool {
-    *seq = target;
-    render_frame(ctx, target);
-    eprintln!("\x1b[K⏭ {msg} —— 空格继续或输入命令");
-    pause_loop(ctx, seq)
-}
-
-/// 暂停循环：保持当前帧。空格/回车继续；q 退出；其他命令照常执行（跳转后保持暂停）
-/// 返回 true = 应退出
-#[allow(unsafe_code)]
-fn pause_loop(ctx: &CmdCtx, seq: &mut u32) -> bool {
-    eprintln!("\x1b[K⏸ 已暂停 —— 空格继续 · 命令照常可用（b/f/%/q）");
-    loop {
-        // 暂停中也刷新输入回显
-        render_frame(ctx, *seq);
-        match read_command_line() {
-            Some(c) if c.trim() == " " || c.trim() == "p" || c.trim().is_empty() => {
-                eprintln!("\x1b[K🚀 继续传输");
-                return false;
-            }
-            Some(c) if c.trim() == "q" => return true,
-            Some(raw) => {
-                if process_cmd(&raw, ctx, seq) {
-                    return true;
-                }
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(50)),
-        }
-    }
-}
-
-/// 处理一行命令。返回 true = 应退出
-/// 支持：b<块号> / f<帧号> / N% / q / 未知命令提示
-fn process_cmd(raw_cmd: &str, ctx: &CmdCtx, seq: &mut u32) -> bool {
-    let cmd = raw_cmd.trim();
-    if cmd == "q" {
-        return true;
-    }
-    if let Some(bs) = cmd.strip_prefix('b') {
-        // 块跳转：b<块号>
-        if let Ok(b) = bs.trim().parse::<usize>() {
-            let s = ctx
-                .enc
-                .find_deg1_seq(b, *seq, 8192)
-                .or_else(|| ctx.enc.find_any_seq(b, *seq, 65536));
-            if let Some(s) = s {
-                return jump_and_pause(ctx, seq, s, &format!("已显示块 #{b} 的帧 {s}"));
-            }
-            eprintln!("\x1b[K⚠️ 块 #{b} 在 65536 帧内找不到任何包含它的帧");
-        }
-        return false;
-    }
-    if let Some(p) = cmd.strip_suffix('%') {
-        // 百分比跳转
-        if let Ok(pct) = p.trim().parse::<u32>() {
-            let total_est = (ctx.enc.k as u64 * 115 / 100) as u32;
-            let target = (total_est.saturating_mul(pct) / 100).max(1);
-            return jump_and_pause(ctx, seq, target, &format!("已显示 {pct}%（帧 {target}）"));
-        }
-        return false;
-    }
-    if let Some(fs) = cmd.strip_prefix('f') {
-        // 帧跳转：f<帧号>
-        if let Ok(n) = fs.trim().parse::<u32>() {
-            return jump_and_pause(ctx, seq, n, &format!("已显示帧 {n}"));
-        }
-        return false;
-    }
-    // 未知命令提示
-    eprintln!("\x1b[K⚠️ 未知命令: {cmd} —— 空格暂停 · b<块号> · f<帧号> · N% · q 退出");
-    false
-}
-
-/// 等待空格（返回 true）或 q（返回 false）。raw mode 单键。
-#[allow(unsafe_code)]
-fn wait_space_or_q() -> bool {
-    use std::os::fd::AsRawFd;
-    let fd = std::io::stdin().as_raw_fd();
-    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::tcgetattr(fd, &raw mut termios);
-        let mut new = termios;
-        new.c_lflag &= !libc::ICANON; // 关 canonical，单键返回
-        new.c_lflag &= !libc::ECHO;
-        new.c_cc[libc::VMIN] = 1;
-        new.c_cc[libc::VTIME] = 0;
-        libc::tcsetattr(fd, libc::TCSANOW, &raw const new);
-    }
-    let mut buf = [0u8; 1];
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 1) };
-    unsafe {
-        libc::tcsetattr(fd, libc::TCSANOW, &raw const termios);
-    }
-    if n <= 0 {
-        return false;
-    }
-    buf[0] != b'q'
-}
-
-/// 终端列数（TIOCGWINSZ），失败返回 None
-#[allow(unsafe_code)]
-fn terminal_cols() -> Option<u16> {
+fn terminal_size() -> Option<(u16, u16)> {
     use std::os::fd::AsRawFd;
     let fd = std::io::stdout().as_raw_fd();
     let mut ws = libc::winsize {
@@ -590,8 +446,8 @@ fn terminal_cols() -> Option<u16> {
         ws_ypixel: 0,
     };
     let r = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut ws) };
-    if r == 0 && ws.ws_col > 0 {
-        Some(ws.ws_col)
+    if r == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+        Some((ws.ws_col, ws.ws_row))
     } else {
         None
     }
@@ -607,4 +463,154 @@ fn qr_capacity_l(version: usize) -> usize {
     CAP.get(version.saturating_sub(1).min(39))
         .copied()
         .unwrap_or(2953)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn half_settings(args: &[String], terminal: Option<(u16, u16)>) -> Result<Settings, String> {
+        settings(args, terminal, || Render::Half)
+    }
+
+    #[test]
+    fn half_version_reserves_both_terminal_dimensions() {
+        for (screen, version) in [
+            ((80, 24), 5),
+            ((40, 50), 4),
+            ((61, 33), 10),
+            ((200, 80), 10),
+            ((29, 17), 2),
+        ] {
+            let cfg = half_settings(&[], Some(screen)).unwrap();
+            assert_eq!(cfg.version, version);
+            let payload = vec![0; HEADER_LEN + usize::from(cfg.block_len)];
+            let (qr, actual) =
+                qr::render_ansi(&payload, QUIET_ZONE, Some(cfg.version), cfg.render).unwrap();
+            assert_eq!(actual, version);
+            assert!(qr
+                .lines()
+                .all(|line| line.chars().count() <= screen.0 as usize));
+            assert!(qr.lines().count() + CONTROL_ROWS <= screen.1 as usize);
+        }
+        assert!(half_settings(&[], Some((28, 99))).is_err());
+        assert!(half_settings(&[], Some((80, 16))).is_err());
+        assert!(half_settings(&["-v20".into()], Some((80, 24))).is_err());
+        assert_eq!(
+            half_settings(&["-v20".into()], Some((120, 60)))
+                .unwrap()
+                .block_len,
+            838
+        );
+    }
+
+    #[test]
+    fn octant_defaults_and_window_limits() {
+        for (screen, version, block, qr_size) in [
+            ((200, 80), 20, 838, (51, 26)),
+            ((51, 28), 20, 838, (51, 26)),
+            ((50, 28), 19, 772, (49, 25)),
+            ((51, 27), 19, 772, (49, 25)),
+            ((80, 24), 16, 566, (43, 22)),
+            ((15, 10), 2, 12, (15, 8)),
+        ] {
+            let cfg = settings(&[], Some(screen), || Render::Octant).unwrap();
+            assert_eq!((cfg.version, cfg.block_len), (version, block));
+            let payload = vec![0xa5; HEADER_LEN + usize::from(block)];
+            let (qr, _) = qr::render_ansi(&payload, QUIET_ZONE, Some(version), cfg.render).unwrap();
+            assert_eq!(qr.lines().count(), qr_size.1);
+            assert!(qr.lines().all(|row| row.chars().count() == qr_size.0));
+        }
+        for screen in [(14, 30), (80, 9)] {
+            assert!(settings(&[], Some(screen), || Render::Octant).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_render_skips_probe_and_respects_version_and_block() {
+        let manual = |s: &str, size| {
+            let args: Vec<_> = s.split_whitespace().map(String::from).collect();
+            settings(&args, size, || {
+                unreachable!("manual mode must skip detection")
+            })
+        };
+        let half = manual("--render half", None).unwrap();
+        assert_eq!(
+            (half.render, half.version, half.block_len),
+            (Render::Half, 10, 251)
+        );
+        let oct = manual("--render=octant", None).unwrap();
+        assert_eq!(
+            (oct.render, oct.version, oct.block_len),
+            (Render::Octant, 20, 838)
+        );
+        let window = Some((80, 24));
+        assert_eq!(manual("-v10 --render octant", window).unwrap().version, 10);
+        assert!(manual("--render half -v10", window).is_err());
+        assert!(manual("--render octant -v20", window).is_err());
+        assert_eq!(
+            manual("--render octant --block 566", window)
+                .unwrap()
+                .version,
+            16
+        );
+        assert!(manual("--block 567 --render octant", window).is_err());
+        assert!(manual("--render octant -v10 --block 252", window).is_err());
+        assert_eq!(manual("--render octant -v40", None).unwrap().version, 40);
+        let auto = settings(&["--render".into(), "auto".into()], window, || {
+            Render::Octant
+        })
+        .unwrap();
+        assert_eq!((auto.render, auto.version), (Render::Octant, 16));
+    }
+
+    #[test]
+    fn invalid_options_are_rejected_before_encoding() {
+        for args in [
+            "--fps 0",
+            "--fps 61",
+            "--fps",
+            "--fps x",
+            "--render",
+            "--render=",
+            "--render full",
+            "--block 0",
+            "--block 2934",
+            "--block -1",
+            "-v1",
+            "-v41",
+            "-v10 --block 252",
+        ] {
+            let argv: Vec<_> = args.split_whitespace().map(String::from).collect();
+            assert!(half_settings(&argv, None).is_err(), "{args}");
+        }
+        let cfg = half_settings(&["--block".into(), "2933".into()], None).unwrap();
+        assert_eq!(cfg.version, 40);
+        assert!(qr::render_ansi(&[0; 2954], QUIET_ZONE, None, Render::Half).is_err());
+        assert!(qr::render_ansi(&[0; 107], QUIET_ZONE, Some(5), Render::Half).is_err());
+    }
+
+    #[test]
+    fn block_count_never_wraps_in_manifest_or_frame() {
+        let data = vec![42; usize::from(MAX_SOURCE_BLOCKS) + 1];
+        assert!(frame_header(&data, 1, 7).is_err());
+        let header = frame_header(&data[1..], 1, 7).unwrap();
+        let config = half_settings(&["--block".into(), "1".into()], None).unwrap();
+        let manifest = build_manifest_bytes(b"test", &header, &config, false, 65535);
+        assert_eq!(&manifest[18..20], &[255, 255]);
+        assert_eq!(&pack_frame(&header, &[42])[8..10], &[255, 255]);
+    }
+
+    #[test]
+    fn successive_jumps_need_only_one_resume() {
+        let enc = LTEncoder::new(&[42; 1024], 64, 7);
+        let mut state = Playback::default();
+        for command in ["f5", "b3", "50%", "f7"] {
+            state.command(command, &enc).unwrap();
+            assert!(state.paused);
+        }
+        assert_eq!(state.seq, 7);
+        state.command(" ", &enc).unwrap();
+        assert!(!state.paused);
+    }
 }

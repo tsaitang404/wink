@@ -4,14 +4,14 @@
 // codec 字段声明帧流编码（v0.1 只实现 0=黑白）。
 // 字节布局见 protocol/spec.md 第 4 节。
 
-import { MANIFEST_MAGIC, fnv1a, safeFileName } from './protocol';
+import { MANIFEST_MAGIC, checkBlockCount, fnv1a, safeFileName, sourceBlockCount } from './protocol';
 
 export type Codec = 0 | 1 | 2; // 0=黑白 1=四色 2=八色
 
 export interface Manifest {
   version: number; // 1
   payloadType: 0 | 1; // 0=file 1=text
-  compression: 0 | 1;
+  compression: 0 | 1 | 2 | 3;
   codec: Codec;
   name: string;
   originalSize: number;
@@ -29,6 +29,7 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 export function packManifest(m: Manifest): Uint8Array {
+  checkBlockCount(m.k);
   const nameBytes = textEncoder.encode(safeFileName(m.name));
   const out = new Uint8Array(36 + nameBytes.length);
   const dv = new DataView(out.buffer);
@@ -61,10 +62,11 @@ export function parseManifest(bytes: Uint8Array): Manifest | null {
   if (version !== 1) return null;
   const nameLen = dv.getUint16(8, true);
   if (bytes.length !== 36 + nameLen) return null;
+  if (!dv.getUint16(18, true) || !dv.getUint16(20, true)) return null;
   return {
     version,
     payloadType: dv.getUint8(5) as 0 | 1,
-    compression: dv.getUint8(6) as 0 | 1,
+    compression: dv.getUint8(6) as Manifest['compression'],
     codec: dv.getUint8(7) as Codec,
     name: safeFileName(textDecoder.decode(bytes.subarray(36))),
     originalSize: dv.getUint32(10, true),
@@ -82,7 +84,7 @@ export function parseManifest(bytes: Uint8Array): Manifest | null {
 /** 构建 Manifest（发送端用）：算 k/estSeconds */
 export function buildManifest(opts: {
   payloadType: 0 | 1;
-  compression: 0 | 1;
+  compression: Manifest['compression'];
   codec: Codec;
   name: string;
   originalSize: number;
@@ -93,7 +95,7 @@ export function buildManifest(opts: {
   fps: number;
   payloadFnv?: number;
 }): Manifest {
-  const k = Math.max(1, Math.ceil(opts.transmittedSize / opts.blockLen));
+  const k = sourceBlockCount(opts.transmittedSize, opts.blockLen);
   return {
     version: 1,
     payloadType: opts.payloadType,
