@@ -42,12 +42,10 @@ async function startCamera() {
   try {
     setStatus('正在启动解码器…');
     await prepareZXingModule({ overrides: { wasmBinary }, fireImmediately: true });
-    if (!stream || !stream.active) {
-      stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: 1280 } },
-        audio: false,
-      });
-    }
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 1280 } },
+      audio: false,
+    });
     $('video-wrap').classList.remove('hidden');
     video.srcObject = stream;
     await video.play();
@@ -69,6 +67,10 @@ async function startCamera() {
 
 function finish(message: string, ok: boolean) {
   decoding = false;
+  // 隐藏预览不会释放摄像头，启动中途失败时也要停止已获取的轨道。
+  stream?.getTracks().forEach((track) => track.stop());
+  stream = null;
+  video.srcObject = null;
   $('video-wrap').classList.add('hidden');
   startButton.textContent = ok ? '▶ 继续接收' : '▶ 重新接收';
   startButton.style.display = 'inline-block';

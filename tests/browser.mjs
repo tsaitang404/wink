@@ -90,7 +90,8 @@ async function run(sender, receiver, samples) {
     if (!ok) throw new Error(message);
   };
   const queue = [];
-  let camera, tick, delivered;
+  const streams = [];
+  let camera, failAt, tick, delivered;
   const errors = [];
   window.setup = (win) => {
     win.fetch = async () => {
@@ -111,10 +112,22 @@ async function run(sender, receiver, samples) {
       camera.width = camera.videoWidth = 1280;
       camera.height = camera.videoHeight = 720;
       camera.readyState = 4;
-      camera.play = async () => {};
+      camera.srcObject = null;
+      camera.play = async () => {
+        if (failAt === 'play') throw new Error('play');
+      };
       doc.getElementById('cam').replaceWith(camera);
       Object.defineProperty(win.navigator, 'mediaDevices', {
-        value: { getUserMedia: async () => ({ active: true }) },
+        value: {
+          getUserMedia: async () => {
+            if (failAt === 'getUserMedia') throw new Error('getUserMedia');
+            // 使用浏览器原生轨道，确保结束时每条轨道都被停止。
+            const stream = camera.captureStream(0);
+            stream.addTrack(stream.getVideoTracks()[0].clone());
+            streams.push(stream);
+            return stream;
+          },
+        },
       });
       win.requestAnimationFrame = (cb) => queue.push(cb);
     } else {
@@ -150,12 +163,26 @@ async function run(sender, receiver, samples) {
     );
   }
   async function start() {
+    const count = streams.length;
     r('start-btn').click();
     r('start-btn').click();
     await until(() => queue.length, 'camera start');
     check(queue.length === 1, 'multiple decode loops');
+    check(
+      streams.length === count + 1 && camera.srcObject === streams[count],
+      'camera not reopened',
+    );
+  }
+  function checkReleased() {
+    check(!queue.length && !r('start-btn').disabled, 'idle receiver still running');
+    check(
+      streams.every((stream) => !stream.active),
+      'camera still active: ' + r('status').textContent,
+    );
+    check(camera.srcObject === null, 'camera still attached');
   }
   async function scan(source = s('qr')) {
+    check(camera.srcObject?.active, 'camera stopped during reception');
     if (typeof source === 'string') {
       const img = new Image();
       img.src = samples[source];
@@ -168,9 +195,10 @@ async function run(sender, receiver, samples) {
     ctx.drawImage(source, (1280 - source.width) / 2, (720 - source.height) / 2);
     check(queue.length === 1, 'missing or duplicated animation frame');
     await queue.shift()();
+    if (!queue.length) checkReleased();
   }
   function done(text, verified) {
-    check(!queue.length && !r('start-btn').disabled, 'idle receiver still running');
+    check(!queue.length, 'receiver did not finish');
     check(r('result').style.display === 'block', 'missing result: ' + r('status').textContent);
     check(r('text-preview').textContent === text, 'wrong payload');
     check(r('verified').hidden === !verified, 'incorrect SHA-256 badge');
@@ -222,6 +250,14 @@ async function run(sender, receiver, samples) {
   s('stop-btn').click();
   check(!s('qr-size').disabled && !tick, 'stop');
   s('qr-size').value = '20';
+
+  for (const method of ['getUserMedia', 'play']) {
+    failAt = method;
+    r('start-btn').click();
+    await until(() => r('status').textContent.includes('启动失败，' + method), method);
+    checkReleased();
+  }
+  failAt = undefined;
 
   await choose('文本片段', 'still a file');
   s('start-btn').click();
@@ -429,7 +465,7 @@ try {
   const error = log.slice(log.indexOf('WINK_FAIL')).slice(0, 800);
   assert.ok(log.includes('WINK_PASS'), log.includes('WINK_FAIL') ? error : log.slice(-800));
   console.log(
-    'Offline browser checks passed: file switch, QR settings, jumps, text, retries, previews.',
+    'Offline browser checks passed: file switch, QR settings, jumps, text, camera release, retries, previews.',
   );
   if (process.env.WINK_CLI)
     console.log('Rust CLI → half / octant → ZXing → XZ → SHA-256 and byte comparison passed.');
