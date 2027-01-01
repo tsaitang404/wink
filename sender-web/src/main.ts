@@ -1,11 +1,13 @@
 // wink 发送端（单 HTML）：选文件 → 元信息 QR → 参数可调 → 帧流
+import { version } from '../../package.json';
 import * as QRCode from 'qrcode';
 import { LTEncoder } from '../../shared/fountain.ts';
 import { packFrame, fnv1a, HEADER_LEN } from '../../shared/protocol.ts';
 import { packFile, packSnippet } from '../../shared/container.ts';
-import { buildManifest, packManifest, LAYOUT_GRID, type Layout } from '../../shared/manifest.ts';
+import { buildManifest, codesPerScreen, packManifest, LAYOUT_GRID, type Layout } from '../../shared/manifest.ts';
 
 const $ = (id: string) => document.getElementById(id)!;
+$('version').textContent = `v${version}`;
 const canvas = $('qr') as HTMLCanvasElement;
 const ctx = canvas.getContext('2d')!;
 
@@ -22,6 +24,7 @@ let fileName = '';
 let fileType = '';
 let container: Uint8Array | null = null;
 let containerCompressed = false;
+let payloadFnv = 0;
 let sessionId = 0;
 let encoder: LTEncoder | null = null;
 let streaming = false;
@@ -64,17 +67,16 @@ async function loadPayload(name: string, type: string, bytes: Uint8Array, displa
   $('filename').textContent = `${name} · ${fmtSize(displaySize ?? bytes.length)}`;
   $('status').textContent = '已选择，生成元信息二维码…';
 
-  // 打包容器（文件场景：传原始字节；文本场景：bytes 已是 WNKT 容器）
-  if (type !== 'text/plain' || true) {
-    // 文件：packFile 产生容器；文本：bytes 是 WNKT 容器
-    if (name !== '文本片段') {
-      const packed = await packFile(name, type, bytes);
-      container = packed.container;
-      containerCompressed = packed.compression !== 'none';
-    } else {
-      container = bytes;
-    }
+  if (name === '文本片段') {
+    container = bytes;
+    containerCompressed = false;
+  } else {
+    const packed = await packFile(name, type, bytes);
+    container = packed.container;
+    containerCompressed = packed.compression !== 'none';
   }
+  // 同一份容器的校验值固定，避免多码时每次刷新都扫描整个文件数次。
+  payloadFnv = fnv1a(container);
 
   renderManifest();
   $('status').textContent = '已就绪 —— 接收端扫码后点开始';
@@ -159,7 +161,7 @@ function renderManifest() {
     sessionId,
     qrVersion,
     fps,
-    payloadFnv: fnv1a(container),
+    payloadFnv,
   });
   const manifestBytes = packManifest(m);
   const est = `${fmtDuration(m.estSeconds)}`;
@@ -187,40 +189,35 @@ function startStream() {
   const { fps } = currentParams();
   streamTimer = setInterval(() => {
     if (!encoder) return;
-    renderFrameAt(seq);
-    seq = (seq + 1) >>> 0;
+    renderScreen(seq);
   }, 1000 / fps);
 }
 
-/** 渲染指定画面：单码画 1 帧；多码画 N 帧（seq = 画面tick × N + 位置p） */
-function renderFrameAt(s: number) {
+/** seq 始终指向下一画面的首帧。一次定时器回调消费整组序号。 */
+function renderScreen(base: number, selected = base) {
   if (!encoder || !container) return;
-  const { blockLen, qrVersion } = currentParams();
-  const g = LAYOUT_GRID[layout];
-  const n = g.rows * g.cols;
-  if (layout === 0) {
-    const block = encoder.encode(s);
-    const frame = packFrame(
-      { sessionId, seq: s, k: encoder.k, blockLen, totalLen: container.length, payloadFnv: fnv1a(container) },
-      block,
+  const { qrVersion } = currentParams();
+  const { blockLen, k } = encoder;
+  const count = codesPerScreen(layout);
+  const frames = [];
+  for (let p = 0; p < count; p++) {
+    const id = (base + p) >>> 0;
+    const bytes = packFrame(
+      { sessionId, seq: id, k, blockLen, totalLen: container.length, payloadFnv },
+      encoder.encode(id),
     );
-    void drawQr(frame, qrVersion);
-  } else {
-    // 多码：画面 tick = floor(s / n)，N 帧 seq 连续
-    const tick = Math.floor(s / n);
-    const frames: Array<{ bytes: Uint8Array; version?: number }> = [];
-    for (let p = 0; p < n; p++) {
-      const frameSeq = tick * n + p;
-      const block = encoder.encode(frameSeq);
-      const frame = packFrame(
-        { sessionId, seq: frameSeq, k: encoder.k, blockLen, totalLen: container.length, payloadFnv: fnv1a(container) },
-        block,
-      );
-      frames.push({ bytes: frame, version: qrVersion });
-    }
-    void drawGrid(frames, layout);
+    frames.push({ bytes, version: qrVersion });
   }
-  updateSeqSlider(s);
+  if (layout === 0) void drawQr(frames[0]!.bytes, qrVersion);
+  else void drawGrid(frames, layout);
+  seq = (base + count) >>> 0;
+  updateSeqSlider(selected);
+}
+
+/** 定位时显示包含目标帧的整组，恢复播放直接从下一组开始。 */
+function seekTo(target: number) {
+  pause();
+  renderScreen(target - (target % codesPerScreen(layout)), target);
 }
 
 /** 暂停：停住当前帧（保持显示），操作后对焦用 */
@@ -245,7 +242,7 @@ function togglePause() {
 
 function start() {
   if (!container) return;
-  const { fps, qrVersion, blockLen } = currentParams();
+  const { blockLen } = currentParams();
   encoder = new LTEncoder(container, blockLen, sessionId);
   streaming = true;
   paused = false;
@@ -285,13 +282,7 @@ function setupSeqSlider(k: number) {
       tip.style.top = `${rect.top - 28}px`;
       // 拖动时：跳到该帧并暂停，且立即渲染目标帧（暂停中也能看到对应帧）
       if (streaming && encoder) {
-        seq = target;
-        if (!paused) {
-          paused = true;
-          if (streamTimer) clearInterval(streamTimer);
-          if (resendTimer) clearInterval(resendTimer);
-        }
-        renderFrameAt(seq);
+        seekTo(target);
         $('status').textContent = `⏭ 已显示帧 ${target} (${pct}%) —— 点击二维码或按空格继续`;
       }
     });
@@ -327,13 +318,7 @@ function blockFromInput() {
     return;
   }
   // 跳到该块的帧，暂停并立即渲染（暂停中就能看到目标帧，对焦后继续）
-  seq = s;
-  if (!paused) {
-    paused = true;
-    if (streamTimer) clearInterval(streamTimer);
-    if (resendTimer) clearInterval(resendTimer);
-  }
-  renderFrameAt(seq);
+  seekTo(s);
   $('status').textContent = `⏭ 已显示块 #${b} 的帧 ${s} —— 点击二维码或按空格继续`;
 }
 
@@ -358,7 +343,7 @@ $('block-input').addEventListener('keydown', (e: KeyboardEvent) => {
 // 参数变化时重新渲染 manifest
 for (const id of ['fps', 'qr-size']) {
   $(id).addEventListener('input', () => {
-    $('fps-label').textContent = ($('fps') as HTMLInputElement).value;
+    $('fps-label').textContent = String(currentParams().fps);
     if (container && !streaming) renderManifest();
   });
 }

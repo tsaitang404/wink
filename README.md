@@ -2,10 +2,11 @@
 
 只靠屏幕和镜头传输文件的工具。发送端把文件编码成喷泉码 QR 帧流，接收端用摄像头扫码重建文件。传输过程不经过任何网络，不需要物理连接。
 
-## 路线图
+## 0.10.x 多码版
 
-- [ ] 多码：zxing 支持同时识别多个二维码，可同时渲染多个码提高带宽
-- [ ] 彩码：通过彩色二维码的 RGB 分量复用一个码，提高带宽
+发送端和接收端请使用[同一版本的发布包](https://github.com/tsaitang404/wink/releases/tag/v0.10.1)。多码版的预览使用 manifest v2，现有 [GitHub Pages 接收端](https://tsaitang404.github.io/wink/) 保留给 0.9.x 单码版。
+
+建议先试 **2×2 四码、v15、15 fps**，让整个白框入镜。同一部手机接收 1 MiB 文件时，四码用时 66.46 秒，同为 15 fps 的单码 v20 用时 105.66 秒。每组只测了一次，实际效果受屏幕、摄像头和拍摄距离影响。详见[实测记录](.hermes/plans/2027-01-01_wink-multiqr-validation.md)。
 
 ## Releases
 
@@ -14,10 +15,9 @@
 | **wink-linux-x86_64** | x86_64 | Rust musl 静态编译单文件 | 零 |
 | **wink-linux-aarch64** | ARM64 (aarch64) | Rust musl 静态编译单文件 | 零 |
 | **wink-sender.html** | 全平台 | 单 HTML（file:// 双击即用） | 零 |
-| **wink-receiver.html** | 手机浏览器 | 通过 GitHub Pages 部署 | 浏览器 |
+| **wink-receiver.html** | 手机浏览器 | 单 HTML，内置扫码解码器 | 需摄像头权限 |
 
-Release 下载：https://github.com/tsaitang404/wink/releases
-接收端在线版：https://tsaitang404.github.io/wink/（自动更新）
+下载后可用 `sha256sum -c SHA256SUMS.txt` 核对全部四个文件。
 
 ## 快速开始
 
@@ -25,10 +25,10 @@ Release 下载：https://github.com/tsaitang404/wink/releases
 ```bash
 # 任意 Linux（x86_64 或 ARM64），直接跑，无需安装
 chmod +x wink-linux-x86_64
-./wink-linux-x86_64 文件 [--fps 30] [--block N] [-v<N>]
+./wink-linux-x86_64 文件 --grid 2x2 -v15 --fps 15
 # → 显示元信息 QR（接收端扫码预览）
 # → 按空格开始喷泉帧流
-# 示例：./wink-linux-x86_64 文件 -v40 --fps 60   # 最大码 + 高帧率
+# 2×2 v15 网格需要 164 列、83 行，另需留出状态和输入行
 ```
 
 播放中命令（底部输入，回车执行）：
@@ -45,8 +45,9 @@ chmod +x wink-linux-x86_64
 
 | 参数 | 说明 | 默认 |
 |---|---|---|
-| `--fps <1-60>` | 帧率，越高带宽越大但接收端解码压力越大 | `30` |
-| `--block <N>` | 块长字节（每个数据块大小）。不传则按二维码容量自动优化（64-512） | 自动 |
+| `--grid` | 可选 `1x2`、`1x3`、`2x2`、`2x3`。单行多码上限 v20，两行多码上限 v15 | 单码 |
+| `--fps <1-60>` | 每秒刷新画面数，每张画面的每个码携带一个独立帧 | 单码 30，多码上限 15 |
+| `--block <N>` | 块长字节（每个数据块大小）。不传则按二维码容量自动选择 | 自动 |
 | `-v<N>` | 二维码版本 1-40（如 `-v15`/`-v20`/`-v40`）。版本越大单码容量越高，但终端渲染越宽、接收端对焦要求越高 | 自动选最大可容纳 |
 
 > 提示：发送端支持 `wink --help` 查看内置帮助。
@@ -55,7 +56,7 @@ chmod +x wink-linux-x86_64
 双击打开 `wink-sender.html` → 选文件 → 调整参数 → 点"开始传输"。
 
 ### 手机接收
-手机浏览器打开 **https://tsaitang404.github.io/wink/** → 启动摄像头 → 对准发送端二维码。
+用手机浏览器打开同版 `wink-receiver.html`，启动摄像头并允许访问。先扫预览，再让发送端开始播放。若浏览器限制本地文件使用摄像头，可将该单文件放到自己的 HTTPS 站点访问。
 
 ## 功能
 
@@ -66,7 +67,7 @@ chmod +x wink-linux-x86_64
 - **帧时间线**：接收端按帧显示接收位图（灰/橙/绿三态），作丢帧诊断
 - **SHA-256 校验**：接收完成校验，失败不交付
 - **跨语言确定性**：Rust 发送端与 TS 接收端逐位一致（golden 向量锁定）
-- **自动构建**：CI 构建 x86_64/ARM64 二进制 + 单 HTML，tag 自动发布
+- **自动构建**：CI 构建 x86_64/ARM64 二进制 + 单 HTML，推送版本标签后生成发布草稿
 
 ## 构建
 
@@ -75,7 +76,8 @@ chmod +x wink-linux-x86_64
 npm install
 npm test                          # 单元测试
 npm run gen-vectors               # 生成金标准向量（协议改动后）
-npx vite build --config sender-web/vite.config.ts   # → sender-web/dist/index.html
+npm run build:all                  # 双端独立 HTML
+npm run test:browser               # Chrome 离线回归，可用 CHROME_BIN 指定浏览器
 
 # Rust 侧（sender-cli）
 cd sender-cli

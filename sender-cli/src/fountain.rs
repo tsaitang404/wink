@@ -230,9 +230,9 @@ mod tests {
 
     #[test]
     fn dlog_known_values() {
-        assert_eq!(dlog(1.0), 0.0);
-        assert_eq!(dlog(2.0), 0.6931471805599453);
-        assert_eq!(dlog(std::f64::consts::E), 1.0);
+        assert_eq!(dlog(1.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(dlog(2.0).to_bits(), std::f64::consts::LN_2.to_bits());
+        assert_eq!(dlog(std::f64::consts::E).to_bits(), 1.0f64.to_bits());
         for x in [0.5f64, 1.5, 10.0, 100.0, 0.25] {
             assert!((dlog(x) - x.ln()).abs() < 1e-12, "dlog({x})");
         }
@@ -247,7 +247,7 @@ mod tests {
     fn soliton_k100_sane() {
         let cdf = soliton_cdf(100);
         assert_eq!(cdf.len(), 100);
-        assert_eq!(cdf[99], 1.0);
+        assert_eq!(cdf[99].to_bits(), 1.0f64.to_bits());
         for i in 1..100 {
             assert!(cdf[i] >= cdf[i - 1], "cdf[{i}] monotone");
         }

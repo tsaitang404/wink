@@ -175,3 +175,23 @@ test('container FNV links to frame header', async () => {
   assert.equal(typeof fnv, 'number');
   assert.ok(fnv >= 0 && fnv <= 0xffffffff);
 });
+
+test('manifest estimates time using all codes in each screen', () => {
+  const options = {
+    name: 'test',
+    payloadType: 0,
+    compression: 0,
+    codec: 0,
+    originalSize: 50000,
+    transmittedSize: 50000,
+    blockLen: 500,
+    sessionId: 7,
+    qrVersion: 15,
+    fps: 15,
+  } as const;
+  for (const layout of [0, 1, 2, 3, 4] as const) {
+    const m = buildManifest({ ...options, layout });
+    assert.equal(m.estSeconds, [8, 4, 3, 2, 2][layout]);
+    assert.equal(m.fps, 15);
+  }
+});

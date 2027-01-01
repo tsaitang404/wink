@@ -18,6 +18,12 @@ export const LAYOUT_GRID: Record<Layout, { rows: number; cols: number }> = {
   4: { rows: 2, cols: 3 },
 };
 
+/** 每次刷新携带的独立数据帧数。fps 始终表示画面刷新频率。 */
+export function codesPerScreen(layout: Layout): number {
+  const { rows, cols } = LAYOUT_GRID[layout];
+  return rows * cols;
+}
+
 export interface Manifest {
   version: number; // 2
   payloadType: 0 | 1; // 0=file 1=text
@@ -127,7 +133,7 @@ export function buildManifest(opts: {
     sessionId: opts.sessionId,
     qrVersion: opts.qrVersion,
     fps: opts.fps,
-    estSeconds: Math.ceil((k * 1.15) / opts.fps),
+    estSeconds: Math.ceil((k * 115) / (100 * opts.fps * codesPerScreen(opts.layout))),
     payloadFnv: opts.payloadFnv ?? 0,
   };
 }

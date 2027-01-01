@@ -148,7 +148,7 @@ mod tests {
     #[test]
     fn fnv1a_abc_matches_golden() {
         // golden: 0x1a47e90b (TS 实测)
-        assert_eq!(fnv1a(b"abc"), 0x1a47e90b);
+        assert_eq!(fnv1a(b"abc"), 0x1a47_e90b);
     }
 
     #[test]
@@ -168,14 +168,12 @@ mod tests {
             k: 8,
             block_len: 64,
             total_len: 512,
-            payload_fnv: 0xdeadbeef,
+            payload_fnv: 0xdead_beef,
         };
         let block: Vec<u8> = (0..64).collect();
         let frame = pack_frame(&h, &block);
         assert_eq!(frame.len(), HEADER_LEN + 64);
-        let (parsed, parsed_block) = parse_frame(&frame).unwrap();
-        assert_eq!(parsed, h);
-        assert_eq!(parsed_block, block);
+        assert_eq!(parse_frame(&frame), Some((h, block.as_slice())));
     }
 
     #[test]

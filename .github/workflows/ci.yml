@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'release/*']
+    branches: [main, multi-qr, 'release/*']
   pull_request:
 
 jobs:
@@ -61,6 +61,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci || npm install
-      - run: npx vite build --config sender-web/vite.config.ts
-        working-directory: .
-      - run: test -f sender-web/dist/index.html && echo "sender HTML built OK"
+      - run: npm run build:all
+      - run: npm run test:browser
+        env:
+          CHROME_BIN: google-chrome

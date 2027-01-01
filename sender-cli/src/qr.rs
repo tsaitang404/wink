@@ -66,56 +66,45 @@ pub fn render_grid_ansi(
     cols: usize,
     rows: usize,
 ) -> (String, u32) {
-    // 每码渲染成行数组
-    let mut codes: Vec<(Vec<String>, u32)> = payloads
+    let codes: Vec<_> = payloads
         .iter()
-        .map(|p| {
-            let (ansi, v) = render_ansi(p, quiet_zone, version_hint);
-            let lines: Vec<String> = ansi
-                .trim_end_matches('\n')
-                .split('\n')
-                .map(String::from)
-                .collect();
-            (lines, v)
-        })
+        .map(|p| render_ansi(p, quiet_zone, version_hint))
         .collect();
-    // 统一行宽（最宽码为准，右补空格）
-    let max_w = codes
+    // render_ansi 只输出空格和单列块字符。UTF-8 字节数随图案变化，不能用于对齐。
+    let width = codes
         .iter()
-        .map(|(l, _)| l.iter().map(String::len).max().unwrap_or(0))
+        .filter_map(|(code, _)| code.lines().next())
+        .map(|line| line.chars().count())
         .max()
         .unwrap_or(0);
-    for (lines, _) in &mut codes {
-        for l in lines {
-            if l.len() < max_w {
-                l.push_str(&" ".repeat(max_w - l.len()));
-            }
-        }
-    }
-    // 网格拼接：每行内横向拼 cols 个码的对应行，行间留 1 空行
+    let gap = " ".repeat(quiet_zone);
     let mut out = String::new();
-    let gap_w = quiet_zone; // 码间距（空格列）
-    for r in 0..rows {
-        let mut row_lines: Vec<Vec<String>> = Vec::new();
-        for c in 0..cols {
-            let idx = r * cols + c;
-            let lines = codes.get(idx).map(|(l, _)| l.clone()).unwrap_or_default();
-            row_lines.push(lines);
-        }
-        let height = row_lines.iter().map(Vec::len).max().unwrap_or(0);
-        for i in 0..height {
-            let mut line = String::new();
-            for (c, l) in row_lines.iter().enumerate() {
-                if c > 0 {
-                    line.push_str(&" ".repeat(gap_w));
-                }
-                line.push_str(l.get(i).map_or("", String::as_str));
-            }
-            out.push_str(&line);
+    for row in 0..rows {
+        if row > 0 {
             out.push('\n');
         }
-        // 行间空行（码间距，半块字符 2 行 = 4 模块）
-        if r + 1 < rows {
+        let mut cells: Vec<_> = (0..cols)
+            .map(|col| {
+                codes
+                    .get(row * cols + col)
+                    .map_or("", |(code, _)| code.as_str())
+                    .lines()
+            })
+            .collect();
+        let height = cells
+            .iter()
+            .map(|cell| cell.clone().count())
+            .max()
+            .unwrap_or(0);
+        for _ in 0..height {
+            for (col, cell) in cells.iter_mut().enumerate() {
+                if col > 0 {
+                    out.push_str(&gap);
+                }
+                let line = cell.next().unwrap_or_default();
+                out.push_str(line);
+                out.extend(std::iter::repeat_n(' ', width - line.chars().count()));
+            }
             out.push('\n');
         }
     }
@@ -154,4 +143,28 @@ fn module_at(
         return false;
     }
     modules[my * size + mx] == qrcode::Color::Dark
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_blocks_keep_each_qr_in_its_own_columns() {
+        let data = [[0u8; 250], [0x55; 250], [0xaa; 250], [0xff; 250]];
+        let payloads: Vec<&[u8]> = data.iter().map(<[u8; 250]>::as_slice).collect();
+        let (grid, _) = render_grid_ansi(&payloads, 2, Some(15), 2, 2);
+        let lines: Vec<_> = grid.lines().collect();
+        assert_eq!(lines.len(), 41 * 2 + 1);
+        assert_eq!(lines[41], "");
+        for (p, bytes) in payloads.iter().enumerate() {
+            let (code, _) = render_ansi(bytes, 2, Some(15));
+            for (y, row) in code.lines().enumerate() {
+                let line = lines[p / 2 * 42 + y];
+                assert_eq!(line.chars().count(), 81 * 2 + 2);
+                let cell: String = line.chars().skip(p % 2 * 83).take(81).collect();
+                assert_eq!(cell, row);
+            }
+        }
+    }
 }
