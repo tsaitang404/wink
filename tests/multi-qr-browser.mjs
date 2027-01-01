@@ -1,7 +1,7 @@
 // npm run build:all && node tests/multi-qr-browser.mjs
 // 使用构建产物和真实 ZXing，替换相机输入和定时器，逐张检查二维码。
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -162,7 +162,7 @@ async function run(sender, receiver, wasm, version) {
     await checkGroup(blockBase + count, count);
     s('stop-btn').click();
   }
-  return failures.join(' | ') || 'passed';
+  if (failures.length) throw new Error(failures.join(' | '));
 }
 
 const dir = mkdtempSync(join(process.cwd(), 'node_modules', '.wink-browser-'));
@@ -177,35 +177,50 @@ try {
   const page = join(dir, 'test.html');
   writeFileSync(
     page,
-    `<!doctype html><body><script>${zxing}
+    `<!doctype html><meta charset="utf-8"><body><script>${zxing}
   </script><script>
-  (${run})(...${args}).catch(e=>String(e.stack)).then(result=>{document.body.textContent=result});
+  (${run})(...${args}).then(
+    () => console.log("WINK_MULTI_PASS"),
+    e => console.error("WINK_MULTI_FAIL " + e.stack)
+  );
   </script>`,
   );
-  const html = execFileSync(
+  // 使用浏览器的完成信号，避免虚拟时间提前耗尽时遗漏异步 WASM 和文件校验。
+  const child = spawn(
     process.env.CHROME_BIN || 'google-chrome-stable',
     [
       '--headless',
+      '--enable-logging=stderr',
+      '--disable-component-update',
       '--disable-gpu',
       '--no-first-run',
       '--disable-extensions',
       '--disable-background-networking',
       '--host-resolver-rules=MAP * ~NOTFOUND',
       '--user-data-dir=' + join(dir, 'profile'),
-      '--virtual-time-budget=12000',
-      '--dump-dom',
       pathToFileURL(page).href,
     ],
     {
-      encoding: 'utf8',
-      timeout: 30000,
-      maxBuffer: 16 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, HOME: dir, TMPDIR: dir, XDG_CONFIG_HOME: dir, XDG_CACHE_HOME: dir },
+      timeout: 45000,
+      stdio: ['ignore', 'ignore', 'pipe'],
     },
   );
-  const result = html.split('<body>')[1]?.split('</body>')[0]?.trim();
-  assert.equal(result?.slice(0, 1200), 'passed');
+  let log = '';
+  child.stderr.setEncoding('utf8').on('data', (chunk) => {
+    log += chunk;
+    if (/WINK_MULTI_(PASS|FAIL)/.test(log)) child.kill();
+  });
+  await new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  const failure = log.indexOf('WINK_MULTI_FAIL');
+  assert.ok(
+    failure < 0 && log.includes('WINK_MULTI_PASS'),
+    failure >= 0 ? log.slice(failure, failure + 1200) : log.slice(-800),
+  );
   console.log('Browser multi-QR regression passed');
 } finally {
-  rmSync(dir, { recursive: true, force: true });
+  rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 }
